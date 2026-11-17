@@ -482,6 +482,29 @@ fn apply_value_inner(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalRes
                 applied.extend(spread);
                 return apply_value(&callee, applied, env);
             }
+            // Atom mutators must run the validator/watch protocol, which needs
+            // the environment; the plain builtins only touch storage.  Each
+            // arm hands `args` on, so it drops `args_root` first (the callee
+            // roots the args again before its own safepoint).
+            match nf.get().name.as_ref() {
+                "atom" if args.len() > 1 => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_atom(args, env);
+                }
+                "swap!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_swap_bang(args, env);
+                }
+                "reset!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_reset_bang(args, env);
+                }
+                "compare-and-set!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_compare_and_set_bang(args, env);
+                }
+                _ => {}
+            }
             // Register the caller's env as a GC root: native functions may
             // call back into Clojure (via invoke()), which creates a fresh Env
             // and may trigger GC.

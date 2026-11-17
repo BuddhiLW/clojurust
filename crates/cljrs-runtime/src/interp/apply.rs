@@ -1138,16 +1138,78 @@ pub fn eval_swap_bang(mut args: Vec<Value>, env: &mut Env) -> EvalResult {
             )));
         }
     };
+    let mut inputs = vec![atom_val.clone(), f.clone()];
+    inputs.extend(args.iter().cloned());
+    let _inputs_root = crate::env::gc_roots::root_values(&inputs);
+    loop {
+        let previous_payload = atom.get().snapshot();
+        let old_val = previous_payload.value.clone();
+        let _old_root = crate::env::gc_roots::root_value(&old_val);
+        let mut call_args = vec![old_val.clone()];
+        call_args.extend(args.iter().cloned());
+        let new_val = crate::env::apply::apply_value(&f, call_args, env)?;
+        let _new_root = crate::env::gc_roots::root_value(&new_val);
+        validate_atom_value(&atom, &new_val, env)?;
+        // Even isolate-local atoms have concurrent writers when the update function
+        // parks or yields on a fiber. Retry instead of overwriting their newer value.
+        if atom.get().compare_and_set(&old_val, new_val.clone()) {
+            fire_watches(&atom.get().watches, &atom_val, &old_val, &new_val, env);
+            check_watch_error()?;
+            drop(_new_root);
+            return Ok(new_val);
+        }
+    }
+}
+
+/// Execute `compare-and-set!` with already-evaluated args:
+/// `[atom, expected, new-val]`.
+///
+/// Mirrors Clojure's `Atom.compareAndSet`: the candidate is validated first
+/// (a rejected candidate throws and leaves the atom untouched), the store is a
+/// single compare-and-set against the snapshot that matched `expected`, and
+/// watches fire with that committed `old -> new` transition only on success.
+/// Validator and watch callbacks run outside the atom's storage lock.
+pub fn eval_compare_and_set_bang(args: Vec<Value>, env: &mut Env) -> EvalResult {
+    if args.len() != 3 {
+        return Err(EvalError::Arity {
+            name: "compare-and-set!".into(),
+            expected: "3".into(),
+            got: args.len(),
+        });
+    }
+    let atom_val = args[0].clone();
+    let atom = match &atom_val {
+        Value::Atom(a) => a.clone(),
+        // shared-atoms carry no validator or watches; the builtin's lock-free
+        // CAS is already the whole protocol.
+        Value::SharedAtom(_) => {
+            return crate::builtins::builtins::builtin_compare_and_set(&args)
+                .map_err(crate::env::error::value_error_to_eval_error);
+        }
+        v => {
+            return Err(EvalError::Runtime(format!(
+                "compare-and-set! requires an atom, got {}",
+                v.type_name()
+            )));
+        }
+    };
+    let _inputs_root = crate::env::gc_roots::root_values(&args);
+    let expected = &args[1];
+    let new_val = args[2].clone();
+    validate_atom_value(&atom, &new_val, env)?;
     let previous_payload = atom.get().snapshot();
     let old_val = previous_payload.value.clone();
-    let mut call_args = vec![old_val.clone()];
-    call_args.extend(args);
-    let new_val = crate::env::apply::apply_value(&f, call_args, env)?;
-    validate_atom_value(&atom, &new_val, env)?;
-    let new_val = atom.get().reset(new_val);
+    let _old_root = crate::env::gc_roots::root_value(&old_val);
+    // Compare against `expected` by identity (Clojure's CAS contract; never
+    // realizes lazy values or runs user code), then commit against the exact
+    // snapshot so the notified transition is the one stored.
+    let matches_expected = old_val.identical(expected);
+    if !matches_expected || !atom.get().compare_and_set(&old_val, new_val.clone()) {
+        return Ok(Value::Bool(false));
+    }
     fire_watches(&atom.get().watches, &atom_val, &old_val, &new_val, env);
     check_watch_error()?;
-    Ok(new_val)
+    Ok(Value::Bool(true))
 }
 
 /// Execute `volatile!` with already-evaluated args: `[init-val]`.
@@ -1417,6 +1479,8 @@ pub fn eval_atom(args: Vec<Value>, env: &mut Env) -> EvalResult {
             got: 0,
         });
     };
+    // The validator below runs user code with GC safepoints.
+    let _args_root = crate::env::gc_roots::root_values(&args);
     let initial = initial.clone();
 
     // Parse keyword options; unknown keys / nil keys are ignored.

@@ -1,6 +1,6 @@
 //! Macro expansion pipeline.
 
-use crate::builtins::form::{form_to_value, resolve_auto_forms};
+use crate::builtins::form::{expand_anon_fn, form_to_value, resolve_auto_forms};
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_types::span::Span;
@@ -170,6 +170,12 @@ fn expand_all(form: &Form, env: &mut Env, scope: &mut Vec<Arc<str>>) -> EvalResu
 
     let span = expanded.span.clone();
     let kind = match &expanded.kind {
+        // Reader anonymous functions must become fn* before IR/AOT lowering.
+        // Recurse into the expansion so macros in its body are expanded too;
+        // quote boundaries are preserved by the ordinary walk below.
+        FormKind::AnonFn(body) => {
+            return expand_all(&expand_anon_fn(body, span), env, scope);
+        }
         FormKind::List(parts) if !parts.is_empty() => {
             // Check if the head is a special form that shouldn't be walked.
             let head_name = match &parts[0].kind {

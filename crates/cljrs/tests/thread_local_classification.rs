@@ -321,11 +321,23 @@ const CLASSIFICATION: &[(&str, &str, Class)] = &[
         "IC_TRACER_REGISTERED",
         Thread("process-wide flag"),
     ),
+    (
+        "cljrs-compiler/src/rt_abi.rs",
+        "VERSIONED_IC",
+        Thread("isolate cache of resolved versioned symbols; never borrowed across a park"),
+    ),
     // ── other crates ────────────────────────────────────────────────────────
     (
         "cljrs/src/session.rs",
         "ASYNC_DRIVER",
         Thread("the isolate's async driver"),
+    ),
+    (
+        "cljrs-value/src/compare.rs",
+        "PENDING",
+        Thread(
+            "sorted-key comparison error, set and drained within one synchronous `checked` call that never parks",
+        ),
     ),
     (
         "cljrs-value/src/symbol.rs",

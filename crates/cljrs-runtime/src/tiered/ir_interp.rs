@@ -453,15 +453,22 @@ fn interpret_ir_body(
             return Err(EvalError::GasExhausted);
         }
 
-        // Resolve phi nodes based on predecessor.
-        for phi in &block.phis {
-            if let Inst::Phi(dst, entries) = phi {
-                for (from_block, var_id) in entries {
-                    if *from_block == prev_block_id {
-                        regs.set(*dst, regs.get_cloned(*var_id));
-                        break;
-                    }
+        // Resolve phi nodes based on predecessor.  Phis are a parallel copy:
+        // read every incoming value before writing any destination, or a
+        // `(recur b a)` that swaps loop locals would see the first phi's new
+        // value in the second (issue #477).
+        if !block.phis.is_empty() {
+            let mut incoming: Vec<(VarId, Value)> = Vec::with_capacity(block.phis.len());
+            for phi in &block.phis {
+                if let Inst::Phi(dst, entries) = phi
+                    && let Some((_, var_id)) =
+                        entries.iter().find(|(from, _)| *from == prev_block_id)
+                {
+                    incoming.push((*dst, regs.get_cloned(*var_id)));
                 }
+            }
+            for (dst, value) in incoming {
+                regs.set(dst, value);
             }
         }
 
@@ -1862,7 +1869,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
 
     // Arities lowered in this call, collected for the cross-defn registry
     // (param_count, is_variadic, ir).
-    let mut registered: Vec<(usize, bool, Arc<IrFunction>)> = Vec::new();
+    let mut registered: Vec<crate::tiered::defn_registry::ArityRegistration> = Vec::new();
 
     // Hold the tier state by `Arc` rather than borrowing it out of `env`,
     // which the lowering call below needs mutably.
@@ -1876,7 +1883,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
             // Keep already-cached arities in the registration so a partial
             // re-lower doesn't drop them from the cross-defn registry.
             if let Some(ir) = ir_cache.get(arity_id) {
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir));
+                registered.push((arity_id, arity.params.len(), arity.rest_param.is_some(), ir));
             }
             continue;
         }
@@ -1905,8 +1912,17 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
                 ir_cache.store(arity_id, ir_func.clone());
                 // The lowering specialized against these defns — invalidate
                 // it (and re-lower lazily) if any of them is rebound.
-                crate::tiered::defn_registry::record_dependents(arity_id, used_externals);
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir_func));
+                crate::tiered::defn_registry::record_dependents(
+                    env.globals.id(),
+                    arity_id,
+                    used_externals,
+                );
+                registered.push((
+                    arity_id,
+                    arity.params.len(),
+                    arity.rest_param.is_some(),
+                    ir_func,
+                ));
                 lowered += 1;
             }
             Err(_) => {

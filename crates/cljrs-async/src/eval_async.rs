@@ -119,12 +119,18 @@ async fn eval_async_inner(form: &Form, env: &mut Env) -> EvalResult {
     // return value of a ^:async fn is `[(await x) (await y)]`). Evaluate
     // each element with eval_async so awaits yield cooperatively instead of
     // blocking the LocalSet thread via the sync condvar path.
+    // Root accumulated values while evaluating later elements, including
+    // across awaits: a returned value's function alloc frame may have closed.
     match &form.kind {
         FormKind::Vector(elems) => {
             let elems = expand_reader_conds_cow(elems).into_owned();
             let mut vals: Vec<Value> = Vec::with_capacity(elems.len());
             for f in &elems {
-                vals.push(Box::pin(eval_async_inner(f, env)).await?);
+                let value = {
+                    let _root = cljrs_runtime::env::gc_roots::root_values(&vals);
+                    Box::pin(eval_async_inner(f, env)).await?
+                };
+                vals.push(value);
             }
             return Ok(Value::Vector(GcPtr::new(PersistentVector::from_iter(vals))));
         }
@@ -136,7 +142,11 @@ async fn eval_async_inner(form: &Form, env: &mut Env) -> EvalResult {
                 .into_owned();
             let mut pairs: Vec<Value> = Vec::with_capacity(elems.len());
             for f in &elems {
-                pairs.push(Box::pin(eval_async_inner(f, env)).await?);
+                let value = {
+                    let _root = cljrs_runtime::env::gc_roots::root_values(&pairs);
+                    Box::pin(eval_async_inner(f, env)).await?
+                };
+                pairs.push(value);
             }
             let kv_pairs: Vec<(Value, Value)> = pairs
                 .chunks(2)
@@ -148,7 +158,11 @@ async fn eval_async_inner(form: &Form, env: &mut Env) -> EvalResult {
             let elems = expand_reader_conds_cow(elems).into_owned();
             let mut vals: Vec<Value> = Vec::with_capacity(elems.len());
             for f in &elems {
-                vals.push(Box::pin(eval_async_inner(f, env)).await?);
+                let value = {
+                    let _root = cljrs_runtime::env::gc_roots::root_values(&vals);
+                    Box::pin(eval_async_inner(f, env)).await?
+                };
+                vals.push(value);
             }
             return Ok(Value::Set(SetValue::Hash(GcPtr::new(
                 PersistentHashSet::from_iter(vals),
@@ -359,10 +373,26 @@ async fn eval_loop_async(args: &[Form], env: &mut Env) -> EvalResult {
     let init_forms: Vec<Form> = bindings.iter().skip(1).step_by(2).cloned().collect();
 
     // Evaluate initial binding values.
+    // Initial entry binds like `let`: each initializer sees the patterns bound
+    // by the initializers before it.  The temporary frame only serves the
+    // initializers; the values are rebound per iteration below.
     let mut current_vals: Vec<Value> = Vec::with_capacity(patterns.len());
-    for form in &init_forms {
-        current_vals.push(Box::pin(eval_async_inner(form, env)).await?);
+    env.push_frame();
+    for (pat, form) in patterns.iter().zip(init_forms.iter()) {
+        let value = match Box::pin(eval_async_inner(form, env)).await {
+            Ok(v) => v,
+            Err(e) => {
+                env.pop_frame();
+                return Err(e);
+            }
+        };
+        if let Err(e) = bind_pattern(pat, value.clone(), env) {
+            env.pop_frame();
+            return Err(e);
+        }
+        current_vals.push(value);
     }
+    env.pop_frame();
 
     let body = &args[1..];
     loop {

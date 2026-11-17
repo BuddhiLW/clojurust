@@ -123,6 +123,8 @@ tests/
                                      seqable?/record? as a table, against Clojure's
                                      answers, over record, deftype, reify and the
                                      built-in kinds
+  bigdecimal_hash.rs               — `1M`/`1.0M`: equal decimals hash equally; map/set
+                                     lookup, assoc, dissoc before and after growth (#512)
   no_gc_eval.rs                    — (no-gc) arithmetic, def provenance, region stack
   mutator_state.rs                 — virtual threads Phase 0: MutatorState save/restore
                                      between two live evaluations on one thread keeps
@@ -137,6 +139,9 @@ tests/
                                      decides against `:default`; deftype field
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
+  sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
+                                     incomparable keys error on build and update,
+                                     the old collection survives (issue #514)
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
@@ -166,13 +171,16 @@ tests/
                                      pins refused in either half of the name
                                      (`mylib/render@sha` and an alias pointing
                                      at the namespace `mylib@sha`)
-  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, shared_atom.rs,
+  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, reduce_kv.rs, shared_atom.rs,
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
+  loop_binding_scope.rs            — `loop` initializers see earlier loop-locals
+                                     and `recur` rebinds in parallel, in the
+                                     tree-walker and the IR tier (issue #477)
   deftype_mutable_tiered.rs        — deftype mutable-field writes under forced
                                      eager IR lowering: the lowerer must decline
                                      a `set!` on a local (own binary — it flips
@@ -722,6 +730,13 @@ vector past 32 elements, with host `archery` 1.2.2 against plugin `archery`
 the collections on one side of the boundary. It is not a promise of a stable
 Rust ABI across arbitrary dependency versions: it removes the need for one here.
 
+### Isolate factory
+
+`IsolateFactory = Arc<dyn Fn() -> Result<Arc<GlobalEnv>, String> + Send + Sync>` builds the runtime of a new isolate.  A `GlobalEnv` holds heap pointers and never crosses threads, so an isolate spawned from Clojure (`spawn-isolate` in `cljrs-async`) gets a runtime of its own; the factory runs on the new isolate's thread, inside its `LocalSet`, and returns a fully initialised environment.
+
+- `GlobalEnv::set_isolate_factory(&self, factory: IsolateFactory)` — install it (the `cljrs` CLI does); replaces any earlier factory
+- `GlobalEnv::isolate_factory(&self) -> Option<IsolateFactory>` — `None` means this runtime may not spawn isolates, which keeps a sandboxed guest on one metered isolate
+
 ### `async_hook` submodule
 
 The optional async-runtime seam (`AsyncRuntime` trait, installed by `cljrs-async`).  `^:async` bodies are never compiled to state machines: on native targets each call runs its body on a fiber, and on wasm32 through `eval_async` (virtual-threads plan Phase 5; TODO.md Phase H is closed).
@@ -1142,7 +1157,11 @@ Evaluate a sequence of forms, returning the value of the last one.
 
 ### `eval_loop(args, env) -> EvalResult`
 
-Evaluate a `loop*` form.  Each iteration is scoped in its own allocation frame
+Evaluate a `loop*` form.  Initial entry binds like `let`: each initializer is
+evaluated with the patterns before it already bound (in a temporary frame), so
+`(let [a 40] (loop [a 2 b (inc a)] …))` binds `b` to `3`.  `recur` evaluates
+all its arguments against the current iteration, then rebinds every pattern
+together in the next iteration's frame.  Each iteration is scoped in its own allocation frame
 so intermediate allocations are freed per iteration: under GC a
 `cljrs_gc::push_alloc_frame()` that drops at the end of the iteration; under
 `no-gc` a `ScratchGuard` popped before the tail expression (recur args or return
@@ -1278,9 +1297,10 @@ behaviour both dispatch paths gain:
 | Function | Operation |
 |---|---|
 | `eval_apply(args, env)` | `apply` — spread the last argument |
-| `eval_atom(args, env)` | `atom` — with `:meta` / `:validator` options |
-| `eval_reset_bang(args, env)` | `reset!` — validator, watches, shared atoms |
+| `eval_atom(args, env)` | `atom` — create an atom, honoring `:meta` / `:validator` options (also used by `apply_value` when `atom` is called as a value with options) |
+| `eval_reset_bang(args, env)` | `reset!` — validate, store, fire watches |
 | `eval_swap_bang(args, env)` | `swap!` — apply f to atom, store result |
+| `eval_compare_and_set_bang(args, env)` | `compare-and-set!` — validate the candidate, CAS against the snapshot *identical* to `expected` (equal-but-distinct values do not match), fire watches only on success. `apply_value` routes `reset!` / `swap!` / `compare-and-set!` native calls here so no dispatch path bypasses the validator/watch contract |
 | `eval_volatile(args)` | `volatile!` — create a new volatile |
 | `eval_vreset_bang(args)` | `vreset!` — reset volatile value |
 | `eval_vswap_bang(args, env)` | `vswap!` — apply f to volatile value, store result |
@@ -1546,11 +1566,23 @@ pub mod lower {
 
 /// Cross-defn IR registry (in submodule `defn_registry`, Phase 10.5):
 /// `globals_id` is `GlobalEnv::id` — a counter value, so a dropped runtime
-/// never leaks its registrations to the next one built.
+/// never leaks its registrations to the next one built.  The tables are
+/// process-global but runtime-owned (#508): `Tiers`' `Drop` calls
+/// retire_runtime and `Tiers::sweep` calls retire_arities, so neither a dead
+/// runtime nor an evicted arity keeps its IR alive through the registry.
 pub mod defn_registry {
-    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<(usize, bool, Arc<IrFunction>)>);
+    /// (arity_id, param_count, is_variadic, ir)
+    pub type ArityRegistration = (u64, usize, bool, Arc<IrFunction>);
+    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<ArityRegistration>);
+    /// Per-(ns, name) generation, bumped by on_redefined.  Sample it *before*
+    /// checking that a fn is its var's current binding (#505).
+    pub fn binding_generation(ns, name) -> u64;
+    /// register_defn only if `generation` is still current; the background
+    /// worker uses this so a retained old fn (var since rebound) is never
+    /// published as the current binding's implementation.
+    pub fn register_defn_if_current(globals_id, ns, name, generation: u64, arities) -> bool;
     pub fn externals_for(globals_id: u64, referenced) -> Vec<ExternalDefn>;
-    pub fn record_dependents(arity_id, used);
+    pub fn record_dependents(globals_id, arity_id, used);
     /// Phase 10.7: externals_for + record_dependents in one step, atomic with
     /// respect to on_redefined (holds the registry lock across the edge write).
     /// The background worker must use this — see lower_worker.rs.
@@ -1560,6 +1592,10 @@ pub mod defn_registry {
     pub fn relower_marked(arity_id) -> bool;     // peek without consuming (dispatch)
     pub fn take_relower(arity_id) -> bool;       // consume (lowering worker only)
     pub fn install_invalidation_hook();          // idempotent; var-rebind hook
+    /// Drop a dead runtime's registrations, dependent edges and relower marks.
+    pub fn retire_runtime(globals_id);
+    /// Drop registrations containing evicted arities + their outgoing edges.
+    pub fn retire_arities(globals_id, arity_ids: &[u64]);
 }
 ```
 
@@ -1650,7 +1686,10 @@ impl Tiers {
     pub fn jit(&self) -> &JitState;                // Tier-2 counters + native code
     pub fn handle(&self) -> Weak<Tiers>;           // for a background worker's request
     pub fn sweep(&self, now, ttl_secs) -> Vec<u64>;// TTL evict IR + drop its JIT bookkeeping
+                                                   // and its defn_registry registrations
 }
+
+impl Drop for Tiers { /* defn_registry::retire_runtime(globals_id) */ }
 
 pub fn live() -> Vec<Arc<Tiers>>;                  // every live runtime's tier state
 pub fn sweep_idle(now, ttl_secs) -> Vec<u64>;      // STW reclaim hook: sweep them all
