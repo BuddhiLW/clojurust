@@ -1,6 +1,7 @@
 #![allow(clippy::arc_with_non_send_sync)]
 pub mod clone;
 pub mod collections;
+pub mod compare;
 pub mod error;
 pub mod hash;
 pub mod intern;
@@ -22,6 +23,7 @@ pub use collections::{
     PersistentArrayMap, PersistentHashMap, PersistentHashSet, PersistentList, PersistentQueue,
     PersistentVector, SortedMap, SortedSet,
 };
+pub use compare::try_compare;
 pub use error::{ExceptionInfo, ValueError, ValueResult};
 pub use hash::ClojureHash;
 pub use intern::{intern_keyword, intern_symbol};
@@ -34,9 +36,9 @@ pub use symbol::Symbol;
 pub use type_hint::TypeHint;
 pub use types::{
     Agent, Arity, Atom, BoundFn, CljxCons, CljxFn, CljxFnArity, CljxFuture, CljxPromise, Delay,
-    DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq, MultiFn, Namespace, NativeFn,
-    NativeFnFunc, NativeFnPtr, Protocol, ProtocolFn, ProtocolMethod, ReferClojureFilter, Thunk,
-    Var, Volatile, bump_protocol_generation, protocol_generation,
+    DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq, MultiFn, Namespace, NativeConsumingFn,
+    NativeFn, NativeFnFunc, NativeFnPtr, Protocol, ProtocolFn, ProtocolMethod, ReferClojureFilter,
+    Thunk, Var, Volatile, bump_protocol_generation, protocol_generation,
 };
 pub use value::{MapValue, ObjectArray, SetValue, TypeInstance, Value};
 

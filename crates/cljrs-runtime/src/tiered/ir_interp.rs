@@ -453,15 +453,22 @@ fn interpret_ir_body(
             return Err(EvalError::GasExhausted);
         }
 
-        // Resolve phi nodes based on predecessor.
-        for phi in &block.phis {
-            if let Inst::Phi(dst, entries) = phi {
-                for (from_block, var_id) in entries {
-                    if *from_block == prev_block_id {
-                        regs.set(*dst, regs.get_cloned(*var_id));
-                        break;
-                    }
+        // Resolve phi nodes based on predecessor.  Phis are a parallel copy:
+        // read every incoming value before writing any destination, or a
+        // `(recur b a)` that swaps loop locals would see the first phi's new
+        // value in the second (issue #477).
+        if !block.phis.is_empty() {
+            let mut incoming: Vec<(VarId, Value)> = Vec::with_capacity(block.phis.len());
+            for phi in &block.phis {
+                if let Inst::Phi(dst, entries) = phi
+                    && let Some((_, var_id)) =
+                        entries.iter().find(|(from, _)| *from == prev_block_id)
+                {
+                    incoming.push((*dst, regs.get_cloned(*var_id)));
                 }
+            }
+            for (dst, value) in incoming {
+                regs.set(dst, value);
             }
         }
 
@@ -1043,6 +1050,7 @@ fn alloc_closure(
     // Create a native function that dispatches to the IR interpreter.
     let nf = NativeFn {
         blocking_func: None,
+        consuming_func: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: fn_name.as_deref().unwrap_or("<ir-closure>").into(),
@@ -1225,7 +1233,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         KnownFn::Add => builtin_arith(&args, "+"),
         KnownFn::Sub => builtin_arith(&args, "-"),
         KnownFn::Mul => builtin_arith(&args, "*"),
-        KnownFn::Div => builtin_arith(&args, "/"),
+        KnownFn::Div => builtin_call_native("/", &args),
         KnownFn::Rem => builtin_arith(&args, "rem"),
         KnownFn::Mod => builtin_call_native("mod", &args),
         KnownFn::UncheckedAdd => builtin_arith(&args, "unchecked-add"),
@@ -1358,8 +1366,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         }
         KnownFn::Nth => builtin_call_native("nth", &args),
         KnownFn::NthLenient => {
-            // Destructuring nth: out-of-bounds yields nil, never throws.  The
-            // 3-arg `nth` returns its default (nil here) for a short collection.
+            // A missing position uses the nil default. Realization can still fail.
             let mut args = args;
             args.push(Value::Nil);
             builtin_call_native("nth", &args)
@@ -1672,7 +1679,7 @@ fn known_fn_to_name(kf: &KnownFn) -> &'static str {
     }
 }
 
-/// Arithmetic dispatch for +, -, *, /, rem.
+/// Arithmetic dispatch for +, -, *, rem and the wrapping variants.
 fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
     if args.len() != 2 {
         return builtin_call_native(op, args);
@@ -1698,13 +1705,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "unchecked-add" => Ok(Value::Long(x.wrapping_add(*y))),
             "unchecked-subtract" => Ok(Value::Long(x.wrapping_sub(*y))),
             "unchecked-multiply" => Ok(Value::Long(x.wrapping_mul(*y))),
-            "/" => {
-                if *y == 0 {
-                    Err(EvalError::Runtime("Divide by zero".to_string()))
-                } else {
-                    Ok(Value::Long(x / y))
-                }
-            }
             "rem" => {
                 if *y == 0 {
                     Err(EvalError::Runtime("Divide by zero".to_string()))
@@ -1718,7 +1718,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "+" | "unchecked-add" => Ok(Value::Double(x + y)),
             "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
             "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-            "/" => Ok(Value::Double(x / y)),
             "rem" => Ok(Value::Double(x % y)),
             _ => builtin_call_native(op, args),
         },
@@ -1728,7 +1727,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-                "/" => Ok(Value::Double(x / y)),
                 "rem" => Ok(Value::Double(x % y)),
                 _ => builtin_call_native(op, args),
             }
@@ -1739,7 +1737,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(*x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(*x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(*x * y)),
-                "/" => Ok(Value::Double(*x / y)),
                 "rem" => Ok(Value::Double(*x % y)),
                 _ => builtin_call_native(op, args),
             }
@@ -1862,7 +1859,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
 
     // Arities lowered in this call, collected for the cross-defn registry
     // (param_count, is_variadic, ir).
-    let mut registered: Vec<(usize, bool, Arc<IrFunction>)> = Vec::new();
+    let mut registered: Vec<crate::tiered::defn_registry::ArityRegistration> = Vec::new();
 
     // Hold the tier state by `Arc` rather than borrowing it out of `env`,
     // which the lowering call below needs mutably.
@@ -1876,7 +1873,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
             // Keep already-cached arities in the registration so a partial
             // re-lower doesn't drop them from the cross-defn registry.
             if let Some(ir) = ir_cache.get(arity_id) {
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir));
+                registered.push((arity_id, arity.params.len(), arity.rest_param.is_some(), ir));
             }
             continue;
         }
@@ -1905,8 +1902,17 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
                 ir_cache.store(arity_id, ir_func.clone());
                 // The lowering specialized against these defns — invalidate
                 // it (and re-lower lazily) if any of them is rebound.
-                crate::tiered::defn_registry::record_dependents(arity_id, used_externals);
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir_func));
+                crate::tiered::defn_registry::record_dependents(
+                    env.globals.id(),
+                    arity_id,
+                    used_externals,
+                );
+                registered.push((
+                    arity_id,
+                    arity.params.len(),
+                    arity.rest_param.is_some(),
+                    ir_func,
+                ));
                 lowered += 1;
             }
             Err(_) => {

@@ -103,6 +103,7 @@ src/
     ir_cache.rs         — IrCache: per-runtime cache of lowered IR keyed by arity ID
     lower.rs            — orchestrates the pure-Rust cljrs_ir::lower pipeline
     lower_worker.rs     — background IR-lowering worker thread ("cljrs-ir-lower")
+    sync.rs             — observable/pausable worker state: idle tracking, phase checkpoints (#510)
     defn_registry.rs    — cross-defn IR registry and invalidation edges
     jit_state.rs        — JitState: per-runtime JIT counters, native-fn table, epochs, OSR slots
     tiers.rs            — Tiers: one runtime's IrCache + JitState, and the index of live ones
@@ -123,6 +124,37 @@ tests/
                                      seqable?/record? as a table, against Clojure's
                                      answers, over record, deftype, reify and the
                                      built-in kinds
+  bigdecimal_hash.rs               — `1M`/`1.0M`: equal decimals hash equally; map/set
+                                     lookup, assoc, dissoc before and after growth (#512)
+  shared_dag_hash.rs               — shared collections as map, set, and memoize keys,
+                                     plus deduplication, hash laws, and lazy mutation (#531)
+  value_laws.rs                    — deterministic and generated value equality, hashing,
+                                     collection updates and sorted comparison laws (#519)
+  closure_body_sharing.rs          — re-evaluating a `fn` literal shares its body
+                                     `Arc` across instances while captures, arity ids
+                                     and `::kw` param resolution stay per instance, and
+                                     the body is GC-charged once per site (#537)
+  lazy_thrown_identity.rs          — an `ex-info` thrown while a lazy seq or
+                                     delay realizes is caught as the original
+                                     value (`ex-message` / `ex-data` exact) through
+                                     reduce, into+xform, doall, seq, deref, in
+                                     TreeWalk and Tiered; a cached failure
+                                     re-throws the identical value
+  lazy_head_retention_probe.rs     — `#[ignore]`d diagnostic: forces GC while consuming
+                                     a lazy seq and prints live object counts per
+                                     consumer (`PROBE_CASE=reduce|loop|fn|recur|retained`,
+                                     run with `--ignored --nocapture`) (#537)
+  call_frame_liveness.rs           — asserting form of that probe: `reduce` (2/3-arg,
+                                     alias, heap accumulator), fn `recur` and a final
+                                     `loop` keep live counts flat; globals, later uses,
+                                     captures, `finally` and non-final loops still retain
+                                     the head; reduce/recur edge cases (TreeWalk and
+                                     TieredNoJit) (#538)
+  callback_result_retention.rs     — `sort-by` keys built by a keyfn survive a comparator
+                                     that collects (callback results are re-rooted in
+                                     the native caller's allocation frame)
+  into_transducer_gc.rs            — `(into to xform from)` survives collection between
+                                     reducing steps over a lazy input (#420)
   no_gc_eval.rs                    — (no-gc) arithmetic, def provenance, region stack
   mutator_state.rs                 — virtual threads Phase 0: MutatorState save/restore
                                      between two live evaluations on one thread keeps
@@ -137,6 +169,9 @@ tests/
                                      decides against `:default`; deftype field
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
+  sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
+                                     incomparable keys error on build and update,
+                                     the old collection survives (issue #514)
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
@@ -166,13 +201,29 @@ tests/
                                      pins refused in either half of the name
                                      (`mylib/render@sha` and an alias pointing
                                      at the namespace `mylib@sha`)
-  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, shared_atom.rs,
+  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, reduce_kv.rs, shared_atom.rs,
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
+  history/mod.rs                   — execution-history differential harness and
+                                     its deterministic matrix (issue #510):
+                                     histories of define / capture / promote /
+                                     rebind / pause-worker / observe steps,
+                                     replayed under several tier configs and
+                                     checked against explicit expectations and
+                                     each other
+  tier_histories.rs                — the matrix under tree-walk, background IR
+                                     and the default tiered path
+  tier_histories_eager.rs          — the matrix under forced eager lowering
+                                     (process-wide switch, own binary); the
+                                     native-JIT run is
+                                     cljrs-compiler/tests/tier_histories_jit.rs
+  loop_binding_scope.rs            — `loop` initializers see earlier loop-locals
+                                     and `recur` rebinds in parallel, in the
+                                     tree-walker and the IR tier (issue #477)
   deftype_mutable_tiered.rs        — deftype mutable-field writes under forced
                                      eager IR lowering: the lowerer must decline
                                      a `set!` on a local (own binary — it flips
@@ -359,6 +410,11 @@ pub fn ir_cache(&self) -> &Arc<tiered::ir_cache::IrCache>;
 /// `on_fn_defined` eagerly lowers only for a tiered runtime with IR live.
 pub fn eval(&self, form: &Form, env: &mut Env) -> EvalResult;
 pub fn call_cljrs_fn(&self, f: &CljxFn, args: &[Value], env: &mut Env) -> EvalResult;
+/// Same dispatch, taking the argument vector: the callee becomes its only
+/// owner, so a parameter its body stops using (a lazy-seq head replaced by
+/// `recur`) is collectable. Only the tree walker takes ownership; compiled
+/// tiers borrow it while it is rooted. `Env::call_cljrs_fn_owned` forwards here.
+pub fn call_cljrs_fn_owned(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
 pub fn on_fn_defined(&self, f: &CljxFn, env: &mut Env);
 
 /// The namespace a qualified symbol's `ns` part names: a `:require … :as`
@@ -437,10 +493,15 @@ installed by `cljrs-tx`.
 - `eval_error_to_thunk_error(error: EvalError) -> ValueError` — the error a
   `Thunk::force` implementation returns: `EvalError::Cancelled` stays
   `ValueError::Cancelled` (so lazy cells leave the thunk pending instead of
-  caching it); every other error becomes `ValueError::Other(message)`.
+  caching it); `EvalError::Thrown(v)` stays `ValueError::Thrown(v)` (so the
+  lazy cell caches and re-throws the original exception, keeping `ex-message`
+  / `ex-data`); every other error becomes `ValueError::Other(message)`.
+  Compiled-code thunks (`rt_lazy_seq` in `cljrs-compiler`) keep `Thrown` the
+  same way.
 - `realize_error_to_eval_error(error: ValueError) -> EvalError` — a
   `LazySeq::try_realize` / `Delay::force` error as an `EvalError::Runtime`,
-  keeping `ValueError::Cancelled` as the uncatchable `EvalError::Cancelled`.
+  keeping `ValueError::Cancelled` as the uncatchable `EvalError::Cancelled`
+  and `ValueError::Thrown(v)` as `EvalError::Thrown(v)`.
 - `value_error_to_eval_error(err: ValueError) -> EvalError` — surface a builtin's
   `ValueError` as a *catchable* `EvalError::Thrown(Value::Error(..))`, preserving
   the original variant and its plain message (no `runtime error:` prefix) so
@@ -706,7 +767,8 @@ Thread-local eval context for Rust→Clojure callbacks (`invoke`, `with_eval_con
 - `install_eval_context(globals, ns)` — push a previously captured context (spawned threads)
 - `install_eval_context_guard(globals, ns) -> EvalContextGuard` — like `install_eval_context`, but pops on drop (including unwind); used by the JIT-native dispatch seam
 - `current_is_async() -> bool` — whether the innermost context is inside an `^:async` body
-- `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body
+- `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body. The result (or thrown value) is re-rooted in the caller's allocation frame (`cljrs_gc::retain_in_alloc_frame`), so native code may buffer results in Rust storage across later callbacks and collections (e.g. `sort-by` keys)
+- `invoke_owned(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — like `invoke`, but the call runs in its own allocation frame and nothing it allocated stays rooted afterwards; the caller must store the result in rooted storage before its next GC-capable operation. Used by `reduce`'s fold so per-step accumulators are not pinned until the fold returns
 - `with_eval_context(f)` — run a closure with a temporary `Env` built from the innermost context
 - `eval_error_to_value_error(error: EvalError) -> ValueError` — preserve thrown values and resource errors; confirm memory faults for compiled entry points
 
@@ -721,6 +783,13 @@ vector past 32 elements, with host `archery` 1.2.2 against plugin `archery`
 1.2.3). Dispatching through the host's pointer keeps the interpreter, the GC and
 the collections on one side of the boundary. It is not a promise of a stable
 Rust ABI across arbitrary dependency versions: it removes the need for one here.
+
+### Isolate factory
+
+`IsolateFactory = Arc<dyn Fn() -> Result<Arc<GlobalEnv>, String> + Send + Sync>` builds the runtime of a new isolate.  A `GlobalEnv` holds heap pointers and never crosses threads, so an isolate spawned from Clojure (`spawn-isolate` in `cljrs-async`) gets a runtime of its own; the factory runs on the new isolate's thread, inside its `LocalSet`, and returns a fully initialised environment.
+
+- `GlobalEnv::set_isolate_factory(&self, factory: IsolateFactory)` — install it (the `cljrs` CLI does); replaces any earlier factory
+- `GlobalEnv::isolate_factory(&self) -> Option<IsolateFactory>` — `None` means this runtime may not spawn isolates, which keeps a sandboxed guest on one metered isolate
 
 ### `async_hook` submodule
 
@@ -1140,9 +1209,27 @@ current namespace, so re-evaluating the site does not re-run the macro.
 
 Evaluate a sequence of forms, returning the value of the last one.
 
+### `call_cljrs_fn(f, args, env)` / `call_cljrs_fn_owned(f, args: Vec<Value>, env)`
+
+Tree-walk a function call with the recur trampoline. The owned form takes the
+argument vector; once parameters are bound (under GC) it overwrites the vector's
+slots with `nil`, because the environment now owns them, so a consumed
+lazy-sequence head replaced by `recur` is collectable (#538). The borrowed form
+copies the caller's slice. A variadic `recur` keeps its replacement values rooted
+while the rest collection is spread. When the body's final form is a direct
+`(loop [...] ...)`/`loop*`, the parameters it shadows with simple binding names are
+set to `nil` in the parameter frame once its initializers have run
+(`special::eval_fn_tail`): they are hidden for the rest of the call. Loops under
+`if`/`let`/`try`/macros, destructured loop bindings, and parameters a closure
+captured keep their references.
+
 ### `eval_loop(args, env) -> EvalResult`
 
-Evaluate a `loop*` form.  Each iteration is scoped in its own allocation frame
+Evaluate a `loop*` form.  Initial entry binds like `let`: each initializer is
+evaluated with the patterns before it already bound (in a temporary frame), so
+`(let [a 40] (loop [a 2 b (inc a)] …))` binds `b` to `3`.  `recur` evaluates
+all its arguments against the current iteration, then rebinds every pattern
+together in the next iteration's frame.  Each iteration is scoped in its own allocation frame
 so intermediate allocations are freed per iteration: under GC a
 `cljrs_gc::push_alloc_frame()` that drops at the end of the iteration; under
 `no-gc` a `ScratchGuard` popped before the tail expression (recur args or return
@@ -1278,9 +1365,10 @@ behaviour both dispatch paths gain:
 | Function | Operation |
 |---|---|
 | `eval_apply(args, env)` | `apply` — spread the last argument |
-| `eval_atom(args, env)` | `atom` — with `:meta` / `:validator` options |
-| `eval_reset_bang(args, env)` | `reset!` — validator, watches, shared atoms |
+| `eval_atom(args, env)` | `atom` — create an atom, honoring `:meta` / `:validator` options (also used by `apply_value` when `atom` is called as a value with options) |
+| `eval_reset_bang(args, env)` | `reset!` — validate, store, fire watches |
 | `eval_swap_bang(args, env)` | `swap!` — apply f to atom, store result |
+| `eval_compare_and_set_bang(args, env)` | `compare-and-set!` — validate the candidate, CAS against the snapshot *identical* to `expected` (equal-but-distinct values do not match), fire watches only on success. `apply_value` routes `reset!` / `swap!` / `compare-and-set!` native calls here so no dispatch path bypasses the validator/watch contract |
 | `eval_volatile(args)` | `volatile!` — create a new volatile |
 | `eval_vreset_bang(args)` | `vreset!` — reset volatile value |
 | `eval_vswap_bang(args, env)` | `vswap!` — apply f to volatile value, store result |
@@ -1314,6 +1402,15 @@ from a zero-arg callable; the above `make_delay_from_fn` is the analogous
 helper for `Delay`.
 
 ### `special.rs` notes
+
+`eval_special_at_site(site, head, args, env)` is the crate-private dispatch
+used by the tree-walker when an immutable source form is available. Function
+literals prepare their desugared bodies once in the source site's cache;
+instances share those `Arc<[Form]>` bodies while retaining fresh captures and
+arity ids. Only the first instance from a site is GC-charged for the shared
+body (`CljxFnArity::charge_body`). Parameter auto-keywords are still resolved per evaluation. The
+public `eval_special` and synthesized `defn`/`letfn` paths keep the uncached
+fallback, and temporary reader-conditional expansions do not populate a site.
 
 `parse_arity` peels primitive type hints (`^long x`, `^doubles a`) off params
 into `CljxFnArity::param_hints`; `let*`/`loop*` binding hints are stripped via
@@ -1546,11 +1643,23 @@ pub mod lower {
 
 /// Cross-defn IR registry (in submodule `defn_registry`, Phase 10.5):
 /// `globals_id` is `GlobalEnv::id` — a counter value, so a dropped runtime
-/// never leaks its registrations to the next one built.
+/// never leaks its registrations to the next one built.  The tables are
+/// process-global but runtime-owned (#508): `Tiers`' `Drop` calls
+/// retire_runtime and `Tiers::sweep` calls retire_arities, so neither a dead
+/// runtime nor an evicted arity keeps its IR alive through the registry.
 pub mod defn_registry {
-    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<(usize, bool, Arc<IrFunction>)>);
+    /// (arity_id, param_count, is_variadic, ir)
+    pub type ArityRegistration = (u64, usize, bool, Arc<IrFunction>);
+    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<ArityRegistration>);
+    /// Per-(ns, name) generation, bumped by on_redefined.  Sample it *before*
+    /// checking that a fn is its var's current binding (#505).
+    pub fn binding_generation(ns, name) -> u64;
+    /// register_defn only if `generation` is still current; the background
+    /// worker uses this so a retained old fn (var since rebound) is never
+    /// published as the current binding's implementation.
+    pub fn register_defn_if_current(globals_id, ns, name, generation: u64, arities) -> bool;
     pub fn externals_for(globals_id: u64, referenced) -> Vec<ExternalDefn>;
-    pub fn record_dependents(arity_id, used);
+    pub fn record_dependents(globals_id, arity_id, used);
     /// Phase 10.7: externals_for + record_dependents in one step, atomic with
     /// respect to on_redefined (holds the registry lock across the edge write).
     /// The background worker must use this — see lower_worker.rs.
@@ -1560,6 +1669,10 @@ pub mod defn_registry {
     pub fn relower_marked(arity_id) -> bool;     // peek without consuming (dispatch)
     pub fn take_relower(arity_id) -> bool;       // consume (lowering worker only)
     pub fn install_invalidation_hook();          // idempotent; var-rebind hook
+    /// Drop a dead runtime's registrations, dependent edges and relower marks.
+    pub fn retire_runtime(globals_id);
+    /// Drop registrations containing evicted arities + their outgoing edges.
+    pub fn retire_arities(globals_id, arity_ids: &[u64]);
 }
 ```
 
@@ -1636,6 +1749,36 @@ Tier 1 IR ──(jit_threshold, 1000 calls; counter restarts at IR publish)─�
   escape hatch for the known limitation that a long-running loop entered at
   Tier 0 cannot tier up mid-call, since the tree-walker has no OSR).
 
+### Worker synchronization (`sync`, issue #510)
+
+Process-wide, observable state for the background lowering and JIT compile
+workers, so tests can order events against them without sleeping.
+
+```rust
+pub enum Phase { Dequeued, Lowered, Published }   // lowering-worker checkpoints
+pub enum Worker { Lower, Jit }
+pub struct SyncTimeout { waiting_for, last_phase, pending_lower, pending_jit } // Display + Error
+
+pub fn note_enqueued(Worker);        // count a request before handing it over
+pub fn note_finished(Worker);        // ... and when it is done (or refused)
+pub fn pending(Worker) -> usize;     // accepted and not yet finished
+pub fn checkpoint(Phase, name: Option<&str>); // worker side; parks if the phase is armed
+pub fn note_invalidated();           // a rebind dropped dependent IR
+pub fn invalidations() -> u64;
+
+pub fn pause_at(Phase);              // the next request to reach Phase parks
+pub fn release();                    // disarm and unpark
+pub fn wait_paused(Phase, Duration) -> Result<(), SyncTimeout>;
+pub fn wait_idle(Duration) -> Result<(), SyncTimeout>; // nothing queued or running
+```
+
+`Lowered` is reached once per arity after its externals are snapshotted and
+before its IR is stored; `Published` after the rebind re-check succeeded and
+before the defn is registered for cross-defn optimization.  The JIT backend in
+`cljrs-compiler` counts its compile requests through `note_enqueued` /
+`note_finished`.  With no pause armed the cost is one uncontended mutex
+acquisition per request per phase.
+
 ### Per-runtime tier state (`tiers`)
 
 `Tiers` is the Tier-1 + Tier-2 state of one runtime, owned by its `GlobalEnv`
@@ -1650,7 +1793,10 @@ impl Tiers {
     pub fn jit(&self) -> &JitState;                // Tier-2 counters + native code
     pub fn handle(&self) -> Weak<Tiers>;           // for a background worker's request
     pub fn sweep(&self, now, ttl_secs) -> Vec<u64>;// TTL evict IR + drop its JIT bookkeeping
+                                                   // and its defn_registry registrations
 }
+
+impl Drop for Tiers { /* defn_registry::retire_runtime(globals_id) */ }
 
 pub fn live() -> Vec<Arc<Tiers>>;                  // every live runtime's tier state
 pub fn sweep_idle(now, ttl_secs) -> Vec<u64>;      // STW reclaim hook: sweep them all

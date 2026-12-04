@@ -23,10 +23,19 @@ use cljrs_value::{
 
 /// Dispatch to the right special-form handler.
 pub fn eval_special(head: &str, args: &[Form], env: &mut Env) -> EvalResult {
+    eval_special_at_site(None, head, args, env)
+}
+
+pub(crate) fn eval_special_at_site(
+    site: Option<&Form>,
+    head: &str,
+    args: &[Form],
+    env: &mut Env,
+) -> EvalResult {
     crate::env::policy::check_special(head)?;
     match head {
         "def" => eval_def(args, env),
-        "fn*" | "fn" => eval_fn(args, env),
+        "fn*" | "fn" => eval_fn_at_site(site, args, env),
         "if" => eval_if(args, env),
         "do" => eval_body(args, env),
         "let*" | "let" => eval_let(args, env),
@@ -200,6 +209,10 @@ pub fn compile_meta_form(meta: &Form, env: &mut Env) -> EvalResult<Value> {
 // ── fn* ───────────────────────────────────────────────────────────────────────
 
 fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
+    eval_fn_at_site(None, args, env)
+}
+
+fn eval_fn_at_site(site: Option<&Form>, args: &[Form], env: &mut Env) -> EvalResult {
     // `:async` may be requested on the first argument, `(fn ^:async [..] ..)`
     // / `(fn ^:async name [..] ..)`, or on the params vector after a name,
     // `(fn name ^:async [..] ..)` (also how `defn name ^:async [..]` arrives).
@@ -234,10 +247,12 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
 
     // A `^hint` on the params vector or on an arity clause is advisory — the
     // structural shape is the form underneath it.
-    let arities = match &rest[0].unmeta().kind {
+    let clauses: Vec<(&Form, &[Form])> = match &rest[0].unmeta().kind {
         FormKind::Vector(_) => {
             // Single arity: (fn* [params] body...)
-            vec![parse_arity(&rest[0], &rest[1..])?]
+            // Resolve auto-keywords in patterns in the defining namespace,
+            // before either the interpreter or IR consumes the parameters.
+            vec![(&rest[0], &rest[1..])]
         }
         FormKind::List(_) => {
             // Multi-arity: (fn* ([params] body...) ...)
@@ -247,7 +262,7 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
                         if forms.is_empty() {
                             return Err(EvalError::Runtime("arity clause requires params".into()));
                         }
-                        parse_arity(&forms[0], &forms[1..])
+                        Ok((&forms[0], &forms[1..]))
                     } else {
                         Err(EvalError::Runtime("expected arity clause (list)".into()))
                     }
@@ -261,8 +276,40 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
         }
     };
 
-    // Capture closed-over locals.
-    let (closed_over_names, closed_over_vals) = env.all_local_bindings();
+    // Re-evaluating a function literal creates fresh closure state, but its
+    // immutable code and pre/post desugaring belong to the source site.
+    let bodies = site.map(|site| {
+        site.expansion.function_bodies(|| {
+            clauses
+                .iter()
+                .map(|(_, body)| desugar_pre_post_conditions(body).into())
+                .collect()
+        })
+    });
+    // A site's forms are immutable, so the prepared bodies always line up
+    // with its clauses; fall back to fresh copies rather than trust a
+    // mismatched entry if that invariant were ever broken.
+    let bodies = bodies.filter(|bodies| bodies.len() == clauses.len());
+    let mut arities = Vec::with_capacity(clauses.len());
+    for (i, (params, body)) in clauses.iter().enumerate() {
+        arities.push(parse_arity_with_body(
+            &resolve_auto_forms(params, env)?,
+            body,
+            bodies.as_ref().map(|bodies| &bodies[i]),
+        )?);
+    }
+    // The shared bodies are charged to the GC once per site, by the first
+    // closure built from them; later instances charge only their own parts.
+    if let (Some(site), Some(_)) = (site, &bodies)
+        && !site.expansion.claim_function_body_charge()
+    {
+        for arity in &mut arities {
+            arity.charge_body = false;
+        }
+    }
+
+    let (closed_over_names, closed_over_vals) =
+        super::capture::capture_locals(&arities, name.as_deref(), env);
 
     let mut cljrs_fn = CljxFn::new(
         name.clone(),
@@ -292,6 +339,14 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
 
 /// Parse one arity: params-form and body forms.
 pub fn parse_arity(params_form: &Form, body: &[Form]) -> EvalResult<CljxFnArity> {
+    parse_arity_with_body(params_form, body, None)
+}
+
+fn parse_arity_with_body(
+    params_form: &Form,
+    body: &[Form],
+    prepared_body: Option<&Arc<[Form]>>,
+) -> EvalResult<CljxFnArity> {
     let Some(param_forms) = params_form.as_vector() else {
         return Err(EvalError::Runtime(
             "fn arity params must be a vector".into(),
@@ -351,12 +406,15 @@ pub fn parse_arity(params_form: &Form, body: &[Form]) -> EvalResult<CljxFnArity>
         }
     }
 
-    let body = desugar_pre_post_conditions(body);
+    let body = prepared_body
+        .cloned()
+        .unwrap_or_else(|| desugar_pre_post_conditions(body).into());
 
     Ok(CljxFnArity {
         params,
         rest_param,
-        body: body.into(),
+        body,
+        charge_body: true,
         destructure_params,
         destructure_rest,
         ir_arity_id: crate::interp::arity::fresh_arity_id(),
@@ -726,6 +784,68 @@ fn eval_chain_normally(
 // ── loop* / recur ─────────────────────────────────────────────────────────────
 
 pub fn eval_loop(args: &[Form], env: &mut Env) -> EvalResult {
+    eval_loop_impl(args, env, None)
+}
+
+/// Evaluate the final form of a tree-walked function body whose parameters
+/// are bound in `env.frames[param_frame]`.
+///
+/// A direct `(loop [...] ...)` / `(loop* [...] ...)` in this position is the
+/// last thing the function does, and its simple binding names hide the
+/// parameters of the same name throughout its body. Once its initializers
+/// have run, such shadowed parameters are unobservable, so they are retired
+/// from the parameter frame: `(defn f [s] (loop [s s] ... (recur (next s))))`
+/// then does not pin the head of `s` for the whole loop (#538).
+///
+/// Anything less direct — a loop under `if`, `let`, `try`, a macro, or with
+/// reader conditionals in its head — is evaluated normally and retains its
+/// outer bindings.
+#[cfg(not(feature = "no-gc"))]
+pub(crate) fn eval_fn_tail(form: &Form, env: &mut Env, param_frame: usize) -> EvalResult {
+    let FormKind::List(parts) = &form.kind else {
+        return eval(form, env);
+    };
+    let Some(head @ ("loop" | "loop*")) = parts.first().and_then(Form::as_symbol) else {
+        return eval(form, env);
+    };
+    if parts
+        .iter()
+        .any(|f| matches!(f.kind, FormKind::ReaderCond { .. }))
+    {
+        return eval(form, env);
+    }
+    // Mirror what `eval` does for any list form before dispatching it.
+    cljrs_value::realization::catch(|| {
+        if !crate::env::gas::charge(1) {
+            return Err(EvalError::GasExhausted);
+        }
+        crate::env::policy::check_special(head)?;
+        eval_loop_impl(&parts[1..], env, Some(param_frame))
+    })
+    .unwrap_or_else(|message| {
+        Err(crate::env::error::value_error_to_eval_error(
+            ValueError::Other(message),
+        ))
+    })
+}
+
+/// Replace with `nil` every binding in `env.frames[frame]` named by a simple
+/// symbol in `patterns`.
+#[cfg(not(feature = "no-gc"))]
+fn retire_shadowed(patterns: &[Form], frame: usize, env: &mut Env) {
+    let Some(frame) = env.frames.get_mut(frame) else {
+        return;
+    };
+    for name in patterns.iter().filter_map(Form::as_symbol) {
+        for (bound, value) in frame.bindings.iter_mut() {
+            if bound.as_ref() == name {
+                *value = Value::Nil;
+            }
+        }
+    }
+}
+
+fn eval_loop_impl(args: &[Form], env: &mut Env, retire_frame: Option<usize>) -> EvalResult {
     let bindings = match args.first().and_then(|f| f.as_vector()) {
         Some(v) => expand_pairs(v)
             .map_err(|_| EvalError::Runtime("loop* binding vector must have even length".into()))?
@@ -741,26 +861,38 @@ pub fn eval_loop(args: &[Form], env: &mut Env) -> EvalResult {
 
     #[cfg(feature = "no-gc")]
     let mut initial_scope = cljrs_gc::alloc_ctx::ScratchGuard::new();
-    for i in (1..bindings.len()).step_by(2) {
-        // The values already evaluated are in no Env frame yet, so root them
-        // while a later init expression runs.
-        let evaluated = {
-            let _vals_root = crate::env::gc_roots::root_values(&current_vals);
-            eval(&bindings[i], env)
-        };
-        match evaluated {
-            Ok(value) => current_vals.push(value),
-            Err(error) => {
-                #[cfg(feature = "no-gc")]
-                {
-                    initial_scope.pop_for_return();
-                    return crate::interp::eval::publish_result(Err(error), None);
-                }
-                #[cfg(not(feature = "no-gc"))]
-                return Err(error);
-            }
+    // Initial entry binds like `let`: each initializer sees the patterns bound
+    // by the initializers before it (not a shadowed outer binding).  The
+    // values are collected and rebound in the per-iteration frame below; this
+    // temporary frame only serves the initializers.
+    let init_result = env.with_frame(|env| -> Result<(), EvalError> {
+        for (pat, init) in patterns.iter().zip(bindings.iter().skip(1).step_by(2)) {
+            // A destructured init value is not itself in any Env frame, so
+            // root the values already evaluated while a later init runs.
+            let value = {
+                let _vals_root = crate::env::gc_roots::root_values(&current_vals);
+                eval(init, env)?
+            };
+            bind_pattern(pat, value.clone(), env)?;
+            current_vals.push(value);
         }
+        Ok(())
+    });
+    #[cfg(feature = "no-gc")]
+    if let Err(error) = init_result {
+        initial_scope.pop_for_return();
+        return crate::interp::eval::publish_result(Err(error), None);
     }
+    #[cfg(not(feature = "no-gc"))]
+    init_result?;
+    // Every initializer has read the outer bindings it needs; from here on
+    // the loop's own bindings hide the shadowed ones (see `eval_fn_tail`).
+    #[cfg(not(feature = "no-gc"))]
+    if let Some(frame) = retire_frame {
+        retire_shadowed(&patterns, frame, env);
+    }
+    #[cfg(feature = "no-gc")]
+    let _ = retire_frame;
     #[cfg(feature = "no-gc")]
     let mut recur_lease = cljrs_gc::region::RegionLease::for_values(&current_vals);
     #[cfg(feature = "no-gc")]
@@ -1947,7 +2079,7 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
     // (letfn [(f [params] body...) ...] body...)
     //
     // Three passes, because a closure here captures VALUES, not cells:
-    // `eval_fn` snapshots `env.all_local_bindings()`, so a name bound after the
+    // `eval_fn` snapshots the referenced local bindings, so a name bound after the
     // closure was built is invisible to it forever. Binding each fn as it was
     // built therefore gave letfn `let`-like sequential scope — a backward
     // reference resolved, a forward one or a mutual pair raised "unbound
@@ -1959,8 +2091,8 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
 
     env.push_frame();
 
-    // Pass 1: bind every name to nil, so the pass-2 snapshot CONTAINS all of
-    // them. A capture list cannot grow after the fact; it can only be corrected.
+    // Pass 1: bind every name to nil, so pass 2 can capture any referenced
+    // sibling. A capture list cannot grow after the fact; only be corrected.
     for binding in &bindings {
         if let Some(parts) = binding.as_list() {
             if parts.is_empty() {
@@ -1976,8 +2108,8 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
         }
     }
 
-    // Pass 2: build the closures. Each captures the real value of any sibling
-    // already built and nil for the rest.
+    // Pass 2: build the closures. Each captures the real value of any referenced
+    // sibling already built and nil for referenced siblings not yet built.
     let mut built: Vec<(Arc<str>, Value)> = Vec::new();
     for binding in &bindings {
         if let Some(parts) = binding.as_list() {

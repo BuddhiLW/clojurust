@@ -67,7 +67,10 @@ src/
   gc_header       — (GC mode only) GcBoxHeader, drop/trace fns
   gc_full         — (GC mode only) GcHeap, HeapProxy, HEAP (per-isolate proxy),
                     ALLOC_ROOTS, AllocRootGuard (push_alloc_frame();
-                    release() unroots the frame's allocations so far)
+                    release() unroots the frame's allocations so far),
+                    retain_in_alloc_frame(&impl Trace) (roots a value's
+                    immediate references in the current frame without
+                    marking them; a no-op stub under no-gc)
   nogc_stubs      — (no-gc mode) stub GcHeap, GcConfig, cancellation stubs
   static_arena.rs — (no-gc mode) global program-lifetime bump allocator;
                     in debug builds, tracks chunk ranges for is_static_addr()
@@ -505,6 +508,12 @@ impl IsolateControl {
 }
 pub struct CollectionReport { pub bytes_before, pub bytes_after, pub bytes_returned, pub bytes_pending, pub duration }
 pub struct MemoryCharge;   // RAII; Drop returns its bytes once
+impl MemoryCharge {
+    pub fn class(&self) -> MemoryClass;
+    pub fn bytes(&self) -> usize;
+    pub fn absorb(&mut self, other: MemoryCharge);  // merge a same-class charge
+    pub fn shrink_to(&mut self, bytes: usize);      // return the excess now
+}
 pub struct MemoryLimitExceeded { pub class, pub requested, pub committed, pub hard_limit }
 pub struct MemorySnapshot { /* strict flag, limits, pressure, committed/used/free
                                credit and peaks, per class, per isolate, transitions,

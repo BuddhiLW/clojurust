@@ -452,7 +452,7 @@ pub fn apply_value(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalResul
     )
 }
 
-fn apply_value_inner(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalResult {
+fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> EvalResult {
     // Root the callee and args so they survive any GC triggered at the safepoint.
     // These values are on the Rust stack but not yet in any Env frame.
     //
@@ -482,6 +482,29 @@ fn apply_value_inner(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalRes
                 applied.extend(spread);
                 return apply_value(&callee, applied, env);
             }
+            // Atom mutators must run the validator/watch protocol, which needs
+            // the environment; the plain builtins only touch storage.  Each
+            // arm hands `args` on, so it drops `args_root` first (the callee
+            // roots the args again before its own safepoint).
+            match nf.get().name.as_ref() {
+                "atom" if args.len() > 1 => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_atom(args, env);
+                }
+                "swap!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_swap_bang(args, env);
+                }
+                "reset!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_reset_bang(args, env);
+                }
+                "compare-and-set!" => {
+                    drop(args_root);
+                    return crate::interp::apply::eval_compare_and_set_bang(args, env);
+                }
+                _ => {}
+            }
             // Register the caller's env as a GC root: native functions may
             // call back into Clojure (via invoke()), which creates a fresh Env
             // and may trigger GC.
@@ -489,13 +512,37 @@ fn apply_value_inner(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalRes
             let _context = crate::env::callback::scoped_eval_context(env);
             let _native_frame =
                 cljrs_gc::fiber::native_frame(&nf.get().name, &nf.get().diagnostic_id);
-            (nf.get().func)(&args).map_err(crate::env::error::value_error_to_eval_error)
+            // This frame owns the rooted argument buffer, so a consuming
+            // native may retire the slots it takes over (see `NativeFn::consuming`).
+            match &nf.get().consuming_func {
+                Some(consume) => {
+                    // A consuming native overwrites argument slots in place,
+                    // which the borrowing root forbids. Swap it for an
+                    // unchecked root over the same buffer; no safepoint runs
+                    // between the two.
+                    drop(args_root);
+                    // SAFETY: `consume` takes a slice, so it can overwrite
+                    // slots but cannot resize or free the buffer, and `args`
+                    // outlives this guard.
+                    let _consumed_root =
+                        unsafe { crate::env::gc_roots::root_values_unchecked(&args) };
+                    consume(&mut args)
+                }
+                None => (nf.get().func)(&args),
+            }
+            .map_err(crate::env::error::value_error_to_eval_error)
         }
         Value::Fn(f) => {
             if let Some(fut) = dispatch_if_async(callee, &args, env) {
                 return Ok(fut);
             }
-            env.call_cljrs_fn(f.get(), &args)
+            // Unroot before handing the vector over: the callee roots it
+            // itself, and may free this buffer (on `recur`) while the call
+            // is still running. Until it does, `args` is unrooted: no GC
+            // safepoint may run between here and the callee's root (debug
+            // builds assert this; see `gc_roots::unrooted_handoff`).
+            drop(args_root);
+            env.call_cljrs_fn_owned(f.get(), args)
         }
         Value::BoundFn(bf) => {
             let bf_ref = bf.get();

@@ -338,7 +338,7 @@ pub unsafe extern "C" fn rt_const_keyword(ptr: *const u8, len: u64) -> *const Va
     intern_keyword(name)
 }
 
-/// Create a symbol.  `ptr`/`len` is the simple name.
+/// Create a symbol from its reader spelling, including namespace and version.
 ///
 /// # Safety
 /// `ptr` must point to valid UTF-8 data of `len` bytes.
@@ -347,7 +347,7 @@ pub unsafe extern "C" fn rt_const_keyword(ptr: *const u8, len: u64) -> *const Va
 pub unsafe extern "C" fn rt_const_symbol(ptr: *const u8, len: u64) -> *const Value {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as *const () as usize) };
     let name = std::str::from_utf8(bytes).unwrap_or("??");
-    box_val(Value::symbol(Symbol::simple(name)))
+    box_val(Value::symbol(Symbol::parse(name)))
 }
 
 /// Materialize an exact regex, ratio, or BigDecimal constant from its source
@@ -508,7 +508,7 @@ fn signal_error(error: cljrs_value::ValueError) -> *const Value {
         ValueError::Cancelled => ResourceError::Cancelled,
         ValueError::MemoryLimitExceeded(fault) => ResourceError::Memory(fault),
         ValueError::Thrown(value) => return unsafe { rt_throw(box_val(value)) },
-        other => return throw_str(other.to_string()),
+        other => return throw_error(other),
     };
     PENDING_RESOURCE_ERROR.with(|slot| {
         slot.borrow_mut().get_or_insert(resource);
@@ -528,15 +528,15 @@ fn compiled_result(ptr: *const Value) -> cljrs_value::ValueResult<Value> {
 }
 
 fn throw_str(msg: String) -> *const Value {
-    let exc = box_val(Value::Error(GcPtr::new(
-        cljrs_value::error::ExceptionInfo::new(
-            cljrs_value::ValueError::Other(msg.clone()),
-            msg,
-            None,
-            None,
-        ),
+    throw_error(cljrs_value::ValueError::Other(msg))
+}
+
+fn throw_error(error: cljrs_value::ValueError) -> *const Value {
+    let msg = error.to_string();
+    let exc = Value::Error(GcPtr::new_critical(cljrs_value::error::ExceptionInfo::new(
+        error, msg, None, None,
     )));
-    unsafe { rt_throw(exc) }
+    unsafe { rt_throw(&exc) }
 }
 
 /// Raise an out-of-bounds condition carrying the structured
@@ -851,14 +851,10 @@ pub unsafe extern "C" fn rt_unchecked_mul(a: *const Value, b: *const Value) -> *
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_div(a: *const Value, b: *const Value) -> *const Value {
     bump_boxed_arith();
-    let a = unsafe { val_ref(a) };
-    let b = unsafe { val_ref(b) };
-    match (a, b) {
-        (Value::Long(x), Value::Long(y)) if *y != 0 => intern_long(x / y),
-        (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x / y)),
-        (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 / y)),
-        (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x / *y as f64)),
-        _ => rt_const_nil(),
+    let args = [unsafe { val_ref(a) }.clone(), unsafe { val_ref(b) }.clone()];
+    match cljrs_runtime::builtins::builtins::builtin_div(&args) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -1446,7 +1442,7 @@ pub unsafe extern "C" fn rt_count(coll: *const Value) -> *const Value {
         Value::Map(m) => m.count(),
         Value::Set(s) => s.count(),
         Value::List(l) => l.get().count(),
-        Value::Str(s) => s.get().len(),
+        Value::Str(s) => s.get().chars().count(),
         Value::Nil => 0,
         // Lazy/cons seqs — e.g. the result of `filter`/`map`/`mapcat` — must
         // be walked and realized to be counted.  Without this arm `count`
@@ -1990,10 +1986,10 @@ pub unsafe extern "C" fn rt_assoc(
     // `builtin_assoc`) — `unwrap_meta()` above only peels it off to dispatch
     // on the underlying collection kind.
     match m {
-        Value::Map(map) => {
-            let new_map = map.assoc(k, v);
-            box_coll_val(apply_meta(Value::Map(new_map), meta))
-        }
+        Value::Map(map) => match map.try_assoc(k, v) {
+            Ok(new_map) => box_coll_val(apply_meta(Value::Map(new_map), meta)),
+            Err(e) => throw_str(e.to_string()),
+        },
         Value::TypeInstance(ti) => {
             let mut fields = ti.get().fields.clone();
             fields = fields.assoc(k, v);
@@ -2041,9 +2037,11 @@ pub unsafe extern "C" fn rt_conj(coll: *const Value, val: *const Value) -> *cons
             ))
         }
         Value::Set(s) => {
-            // Sorted sets: delegate to interpreter (rare path)
-            let new_set = s.conj(val);
-            box_coll_val(apply_meta(Value::Set(new_set), meta))
+            // Sorted sets: the element must be comparable with the others.
+            match s.try_conj(val) {
+                Ok(new_set) => box_coll_val(apply_meta(Value::Set(new_set), meta)),
+                Err(e) => throw_str(e.to_string()),
+            }
         }
         _ => rt_const_nil(),
     }
@@ -2121,6 +2119,7 @@ pub unsafe extern "C" fn rt_make_fn(
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
@@ -2201,6 +2200,7 @@ pub unsafe extern "C" fn rt_make_fn_variadic(
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
@@ -2310,6 +2310,7 @@ pub unsafe extern "C" fn rt_make_fn_multi(
     let fn_name = name.clone();
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name,
@@ -3097,34 +3098,39 @@ pub unsafe extern "C" fn rt_disj(set: *const Value, val: *const Value) -> *const
     }
 }
 
-/// `(nth coll idx)`.
+/// Destructuring lookup, equivalent to `(nth coll idx nil)`.
 ///
 /// # Safety
 /// Both pointers must be valid.
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_nth(coll: *const Value, idx: *const Value) -> *const Value {
-    let coll = unsafe { val_ref(coll) }.unwrap_meta();
-    let idx = unsafe { val_ref(idx) };
-    let i = match idx {
-        Value::Long(n) => *n as usize,
-        _ => return rt_const_nil(),
-    };
-    match coll {
-        // Return interior pointer for Vector — no alloc.
-        Value::Vector(v) => match v.get().nth(i) {
-            Some(val) => val as *const Value,
-            None => intern_nil(),
-        },
-        Value::List(l) => box_or_intern_val(l.get().iter().nth(i).cloned().unwrap_or(Value::Nil)),
-        Value::Str(s) => box_or_intern_val(
-            s.get()
-                .chars()
-                .nth(i)
-                .map(Value::Char)
-                .unwrap_or(Value::Nil),
-        ),
-        _ => intern_nil(),
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, true)
+}
+
+/// Strict user lookup, `(nth coll idx)`.
+///
+/// # Safety
+/// Both pointers must be valid.
+#[unsafe(no_mangle)]
+#[cljrs_export_macro::catch_realization(throw_str, signal_error)]
+pub unsafe extern "C" fn rt_nth_strict(coll: *const Value, idx: *const Value) -> *const Value {
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, false)
+}
+
+fn rt_nth_impl(coll: &Value, idx: &Value, lenient: bool) -> *const Value {
+    // A successful vector lookup can return an interior pointer. Misses,
+    // conversions and other collection types use the canonical builtin.
+    if let (Value::Vector(v), Value::Long(index)) = (coll.unwrap_meta(), idx)
+        && let Ok(index) = usize::try_from(*index)
+        && let Some(value) = v.get().nth(index)
+    {
+        return value;
+    }
+    let default = lenient.then_some(&Value::Nil);
+    match cljrs_runtime::builtins::builtins::nth(coll, idx, default) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -3188,6 +3194,18 @@ pub unsafe extern "C" fn rt_contains(coll: *const Value, key: *const Value) -> *
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
+    // A lazy seq can realize to nil, an empty collection, or another lazy
+    // seq. Unwrap iteratively before testing emptiness, without forcing a
+    // non-empty cons's tail. In particular, `next` relies on this to return
+    // actual nil rather than a truthy lazy wrapper at the end of a sequence.
+    let mut coll = coll;
+    while let Value::LazySeq(ls) = unsafe { val_ref(coll) }.unwrap_meta() {
+        let _root = cljrs_runtime::env::gc_roots::root_value(unsafe { val_ref(coll) });
+        coll = match ls.get().try_realize() {
+            Ok(value) => box_val(value),
+            Err(error) => return signal_error(error),
+        };
+    }
     let coll_ref = unsafe { val_ref(coll) }.unwrap_meta();
     match coll_ref {
         Value::Nil => rt_const_nil(),
@@ -3238,7 +3256,7 @@ pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
             }
         }
         // Already a seq — return same pointer.
-        Value::Cons(_) | Value::LazySeq(_) => coll,
+        Value::Cons(_) => coll,
         _ => rt_const_nil(),
     }
 }
@@ -3261,7 +3279,7 @@ pub unsafe extern "C" fn rt_lazy_seq(thunk_fn: *const Value) -> *const Value {
         fn force(&self) -> cljrs_value::ValueResult<Value> {
             let _root = cljrs_runtime::env::gc_roots::root_value(&self.0);
             cljrs_runtime::env::callback::invoke(&self.0, vec![]).map_err(|e| match e {
-                cljrs_value::ValueError::Cancelled => e,
+                cljrs_value::ValueError::Cancelled | cljrs_value::ValueError::Thrown(_) => e,
                 other => cljrs_value::ValueError::Other(format!("{other}")),
             })
         }
@@ -3665,8 +3683,11 @@ pub unsafe extern "C" fn rt_into(to: *const Value, from: *const Value) -> *const
     // `assoc`, and size-optimal) rather than per-element `assoc` so there are
     // no intermediate map boxes; the result is region-boxed when a region is
     // open.  Only taken when every source element is a clean key/value pair
-    // (a 2-element vector/list) or the source is itself a map.
+    // (a 2-element vector/list) or the source is itself a map.  Sorted
+    // targets go through the interpreter so they stay sorted and reject
+    // incomparable keys.
     if let Value::Map(to_map) = to_ref
+        && !matches!(to_map, MapValue::Sorted(_))
         && let Some(new_pairs) = into_map_pairs(from_ref)
     {
         // Existing entries first, then the new pairs so they win on conflict.
@@ -4551,6 +4572,7 @@ pub fn anchor_rt_symbols() {
     std::hint::black_box(rt_dissoc as *const () as usize);
     std::hint::black_box(rt_disj as *const () as usize);
     std::hint::black_box(rt_nth as *const () as usize);
+    std::hint::black_box(rt_nth_strict as *const () as usize);
     std::hint::black_box(rt_kwargs_map as *const () as usize);
     std::hint::black_box(rt_contains as *const () as usize);
     std::hint::black_box(rt_seq as *const () as usize);
@@ -4858,18 +4880,32 @@ use std::sync::RwLock;
 
 static KW_INTERN: OnceLock<RwLock<std::collections::HashMap<String, SharedVal>>> = OnceLock::new();
 static PROTO_ICS: OnceLock<RwLock<Vec<Arc<ProtoIcCell>>>> = OnceLock::new();
-/// Resolved versioned values cached by compiled call sites, keyed by
-/// `"<ns>/<name@commit>"`.  Versioned bindings are immutable, so entries are
-/// never invalidated; the table permanently roots each boxed value.
-static VERSIONED_IC: OnceLock<RwLock<std::collections::HashMap<String, SharedVal>>> =
-    OnceLock::new();
+/// One isolate's resolved versioned values.
+#[derive(Default)]
+struct VersionedIc {
+    /// Boxed values keyed by `"<ns>/<name@commit>"`.  Versioned bindings are
+    /// immutable, so entries are never invalidated; the table permanently
+    /// roots each boxed value on this isolate's heap.
+    by_key: std::collections::HashMap<String, GcPtr<Value>>,
+    /// The same pointers keyed by a call site in **shared** (AOT) code: the
+    /// addresses of the site's `ns` and `name` string constants, which live
+    /// in the binary's data and are never reused.  It lets such a site find
+    /// its value without building the string key.
+    by_site: std::collections::HashMap<(usize, usize), usize>,
+}
+
+thread_local! {
+    /// Versioned values resolved by compiled call sites of this isolate.
+    ///
+    /// Per isolate, not per process: a versioned value is usually a function,
+    /// which holds pointers into the heap of the isolate that loaded its
+    /// namespace.  Every isolate resolves its own.
+    static VERSIONED_IC: std::cell::RefCell<VersionedIc> =
+        std::cell::RefCell::new(VersionedIc::default());
+}
 
 fn kw_intern_table() -> &'static RwLock<std::collections::HashMap<String, SharedVal>> {
     KW_INTERN.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
-}
-
-fn versioned_ic_table() -> &'static RwLock<std::collections::HashMap<String, SharedVal>> {
-    VERSIONED_IC.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
 }
 
 fn proto_ic_table() -> &'static RwLock<Vec<Arc<ProtoIcCell>>> {
@@ -4897,11 +4933,15 @@ fn ensure_ic_tracer_registered() {
                     visitor.visit(&v.0);
                 }
             }
-            if let Some(table) = VERSIONED_IC.get() {
-                for v in table.read().unwrap().values() {
-                    visitor.visit(&v.0);
+            // The tracer runs on the thread that owns this heap, so this is
+            // the table of the isolate being collected.
+            let _ = VERSIONED_IC.try_with(|table| {
+                if let Ok(table) = table.try_borrow() {
+                    for v in table.by_key.values() {
+                        visitor.visit(v);
+                    }
                 }
-            }
+            });
             if let Some(ics) = PROTO_ICS.get() {
                 for cell in ics.read().unwrap().iter() {
                     if let Some(entry) = cell.0.lock().unwrap().as_ref() {
@@ -4974,21 +5014,30 @@ pub unsafe extern "C" fn rt_kw_ic_fill(ptr: *const u8, len: u64, slot: *mut usiz
 
 /// Versioned-load inline-cache fill (slow path, once per call site).
 ///
-/// Compiled code keeps an 8-byte writable slot per versioned `LoadGlobal`
-/// site (`ns/name@sha`).  Versioned bindings are immutable for the lifetime
-/// of the process, so the slot is filled once and never invalidated — no
-/// epoch or rebind machinery is needed.  On the first execution this bridge
-/// resolves the symbol through the shared versioned resolver (which may
-/// lazily load the `ns@sha` namespace from embedded source or git), interns
-/// the boxed value in a permanently rooted table, and stores the stable
+/// JIT code keeps an 8-byte writable slot per versioned `LoadGlobal` site
+/// (`ns/name@sha`).  Versioned bindings are immutable for the lifetime of the
+/// process, so the slot is filled once and never invalidated — no epoch or
+/// rebind machinery is needed.  On the first execution this bridge resolves
+/// the symbol through the shared versioned resolver (which may lazily load
+/// the `ns@sha` namespace from embedded source or git), interns the boxed
+/// value in the isolate's permanently rooted table, and stores the stable
 /// pointer into the slot.
 ///
-/// Resolution failure leaves the slot empty (so a later execution retries)
+/// The cached value belongs to the calling isolate.  A slot is therefore
+/// valid only in code that one isolate runs, which holds for JIT code (each
+/// runtime compiles its own) and not for AOT code, which every isolate in the
+/// process shares.  AOT call sites pass a **null** `slot` and call this
+/// bridge every time; it then answers from the isolate's table, keyed by the
+/// addresses of the site's `ns` and `name` constants.
+///
+/// Resolution failure leaves the caches empty (so a later execution retries)
 /// and surfaces a pending exception.
 ///
 /// # Safety
-/// `ns_ptr`/`name_ptr` must describe valid UTF-8; `slot` must point to the
-/// call site's 8-byte data slot.
+/// `ns_ptr`/`name_ptr` must describe valid UTF-8, and when `slot` is null
+/// they must stay valid and unmoved for the life of the process; a non-null
+/// `slot` must point to the call site's 8-byte data slot, in code that only
+/// the calling isolate runs.
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_load_global_versioned_ic(
@@ -4998,6 +5047,20 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
     name_len: u64,
     slot: *mut usize,
 ) -> *const Value {
+    let site = (ns_ptr as usize, name_ptr as usize);
+    if slot.is_null()
+        && let Some(raw) = VERSIONED_IC.with(|table| table.borrow().by_site.get(&site).copied())
+    {
+        return raw as *const Value;
+    }
+    // Record a resolved pointer where this call site will find it next time.
+    let remember = |raw: *const Value| {
+        if slot.is_null() {
+            VERSIONED_IC.with(|table| table.borrow_mut().by_site.insert(site, raw as usize));
+        } else {
+            unsafe { *slot = raw as usize };
+        }
+    };
     let ns = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(ns_ptr, ns_len as usize))
     };
@@ -5013,9 +5076,15 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
     };
 
     let key = format!("{ns}/{name}");
-    if let Some(v) = versioned_ic_table().read().unwrap().get(&key) {
-        let raw = v.0.get() as *const Value;
-        unsafe { *slot = raw as usize };
+    let cached = VERSIONED_IC.with(|table| {
+        table
+            .borrow()
+            .by_key
+            .get(&key)
+            .map(|v| v.get() as *const Value)
+    });
+    if let Some(raw) = cached {
+        remember(raw);
         return raw;
     }
 
@@ -5043,21 +5112,27 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
             #[cfg(feature = "no-gc")]
             let val = cljrs_value::publish::publish_value(val);
             ensure_ic_tracer_registered();
-            let mut table = versioned_ic_table().write().unwrap();
-            // Re-check under the write lock so a racing resolution of the
-            // same symbol cannot replace (and un-root) a pointer already
-            // handed out.
-            if let Some(v) = table.get(&key) {
-                let raw = v.0.get() as *const Value;
-                unsafe { *slot = raw as usize };
+            // Resolving may have loaded the namespace, and loading runs code
+            // that can reach this same symbol.  Re-check so that resolution
+            // cannot replace (and un-root) a pointer already handed out.
+            let cached = VERSIONED_IC.with(|table| {
+                table
+                    .borrow()
+                    .by_key
+                    .get(&key)
+                    .map(|v| v.get() as *const Value)
+            });
+            if let Some(raw) = cached {
+                remember(raw);
                 return raw;
             }
             #[cfg(feature = "no-gc")]
             let _storage = cljrs_gc::alloc_ctx::StaticCtxGuard::new();
+            // Allocate before borrowing the table: the root tracer reads it.
             let ptr = GcPtr::new(val);
             let raw = ptr.get() as *const Value;
-            table.insert(key, SharedVal(ptr));
-            unsafe { *slot = raw as usize };
+            VERSIONED_IC.with(|table| table.borrow_mut().by_key.insert(key, ptr));
+            remember(raw);
             raw
         }
         Err(e) => {
@@ -5402,6 +5477,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_symbols_preserve_reader_identity() {
+        let _frame = cljrs_gc::push_alloc_frame();
+        for text in [
+            "plain",
+            "bulwark.commands/register!",
+            "/",
+            "clojure.core//",
+            "library/f@abc1234",
+        ] {
+            // The bytes remain valid for the complete ABI call.
+            let actual = unsafe { rt_const_symbol(text.as_ptr(), text.len() as u64) };
+            assert_eq!(
+                unsafe { val_ref(actual) },
+                &Value::symbol(Symbol::parse(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn boxed_abi_bridges_have_realization_boundaries() {
         let source = include_str!("rt_abi.rs");
         let mut checked = 0;
@@ -5508,7 +5603,7 @@ mod tests {
                     let _fn_root = cljrs_runtime::env::gc_roots::root_value(&f);
                     let to = Value::Vector(GcPtr::new(PersistentVector::empty()));
                     let _to_root = cljrs_runtime::env::gc_roots::root_value(&to);
-                    for op in 0..9 {
+                    for op in 0..11 {
                         assert!(take_pending_exception_value().is_none());
                         let result = unsafe {
                             match op {
@@ -5527,6 +5622,8 @@ mod tests {
                                         .unwrap();
                                     rt_call(&hash, [&lazy as *const Value].as_ptr(), 1)
                                 }
+                                9 => rt_seq(&lazy),
+                                10 => rt_next(&lazy),
                                 _ => unreachable!(),
                             }
                         };
@@ -5744,6 +5841,23 @@ mod tests {
             unsafe { &*n }
         );
     }
+
+    #[test]
+    fn test_count_unicode_strings() {
+        for (text, expected) in [
+            ("", 0),
+            ("ascii", 5),
+            ("café", 4),
+            ("日本語", 3),
+            ("😀", 1),
+            ("e\u{301}", 2),
+        ] {
+            let value = Value::string(text);
+            let _root = cljrs_runtime::env::gc_roots::root_value(&value);
+            let count = unsafe { rt_count(&value) };
+            assert_eq!(unsafe { &*count }, &Value::Long(expected), "{text:?}");
+        }
+    }
 }
 
 fn trace_saved_exception(value: &Option<Value>, visitor: &mut cljrs_gc::MarkVisitor) {
@@ -5851,10 +5965,8 @@ mod resource_review_tests {
             assert_eq!(bytes, invocation.accounted_bytes());
             assert_eq!(slot, 0);
             assert!(
-                !versioned_ic_table()
-                    .read()
-                    .unwrap()
-                    .contains_key(&format!("{ns}/{name}"))
+                !VERSIONED_IC
+                    .with(|table| table.borrow().by_key.contains_key(&format!("{ns}/{name}")))
             );
         }
         let invocation = cljrs_gc::alloc_ctx::InvocationGuard::new(4096);

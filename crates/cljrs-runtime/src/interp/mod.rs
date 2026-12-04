@@ -8,6 +8,7 @@
 
 pub mod apply;
 pub mod arity;
+mod capture;
 pub mod core_alias;
 pub mod destructure;
 pub mod eval;

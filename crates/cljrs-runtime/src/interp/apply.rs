@@ -381,9 +381,16 @@ pub fn eval_call(
         if let Some(fut) = crate::env::apply::dispatch_if_async(&callee, &args, env) {
             return Ok(fut);
         }
-        let _args_root = crate::env::gc_roots::root_values(&args);
-        crate::env::gc_roots::gc_safepoint(env)?;
-        return env.call_cljrs_fn(f.get(), &args);
+        {
+            let _args_root = crate::env::gc_roots::root_values(&args);
+            crate::env::gc_roots::gc_safepoint(env)?;
+        }
+        // Hand the arguments over: keeping a caller copy would pin each
+        // argument (e.g. a lazy-seq head) for the whole call. `args` is
+        // unrooted from here until the callee roots it; no GC safepoint may
+        // run in between (debug builds assert this; see
+        // `gc_roots::unrooted_handoff`).
+        return env.call_cljrs_fn_owned(f.get(), args);
     }
 
     crate::env::apply::apply_value(&callee, args, env)
@@ -657,6 +664,21 @@ pub fn resolve_type_tag(sym: &str) -> Arc<str> {
 
 /// Tree-walking execution path (original implementation).
 pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalResult {
+    // The caller keeps its own slots, so they stay live for the whole call.
+    call_cljrs_fn_owned(f, args.to_vec(), caller_env)
+}
+
+/// Tree-walk `f` applied to `args`, taking ownership of the argument vector.
+///
+/// After the parameters are bound the environment owns them, so (under GC)
+/// the argument slots are cleared: a parameter the body stops using — such as
+/// a lazy-sequence head that `recur` replaces with its `next` — is no longer
+/// pinned by this frame. Callers that pass a vector they still read must use
+/// [`call_cljrs_fn`] instead.
+pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    // The caller unrooted `args` before handing them over; nothing here may
+    // reach a GC safepoint until the loop below roots them (debug-checked).
+    let mut handoff = Some(crate::env::gc_roots::unrooted_handoff());
     let arity = select_arity(f, args.len())?;
 
     // Register the caller's env as a GC root so its local bindings survive
@@ -667,13 +689,20 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
     // This ensures macros qualify symbols relative to their definition site.
     let mut env = Env::with_closure(caller_env.globals.clone(), &f.defining_ns, f);
 
-    let mut current_args = Vec::from(args);
+    let mut current_args = args;
     #[cfg(feature = "no-gc")]
     let mut recur_lease = cljrs_gc::region::RegionLease::default();
     loop {
         // Root current_args on the shadow stack so they survive GC.
         // They haven't been bound into the env yet.
-        let args_root = crate::env::gc_roots::root_values(&current_args);
+        //
+        // SAFETY: the slots are overwritten in place below, which a borrowing
+        // root forbids, but `current_args` is not moved, resized or freed
+        // while this guard lives: it is dropped right after the body, before
+        // a `recur` replaces the vector, and on an early return it drops
+        // before `current_args` does.
+        let args_root = unsafe { crate::env::gc_roots::root_values_unchecked(&current_args) };
+        handoff.take();
 
         // GC safepoint before entering function body
         crate::env::gc_roots::gc_safepoint(&env)?;
@@ -711,6 +740,11 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
 
         // Bind params.
         bind_fn_params(arity, &current_args, &mut env)?;
+        // The frame now owns the parameters; drop this duplicate so a value
+        // the body releases (e.g. a consumed sequence head) is collectable.
+        // Overwrite in place: `args_root` still points at these slots.
+        #[cfg(not(feature = "no-gc"))]
+        current_args.iter_mut().for_each(|slot| *slot = Value::Nil);
 
         // Eval body, catching Recur.
         // Under no-gc: evaluate in scratch, then transfer the return value's
@@ -732,6 +766,13 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
         match result {
             Ok(v) => return Ok(v),
             Err(EvalError::Recur(new_args)) => {
+                // The old parameter frame is gone and `current_args` was
+                // cleared, so these values are rooted only here. Spreading a
+                // variadic tail can realize a lazy seq and collect.
+                // The root borrows `new_args`, so it is dropped before the
+                // vector moves into `current_args`; the next iteration roots
+                // it again before any safepoint.
+                let new_args_root = crate::env::gc_roots::root_values(&new_args);
                 // For variadic arities, recur provides n+1 values where the
                 // last value IS the rest collection (not spread args to be
                 // re-collected). Flatten it so bind_fn_params sees the right
@@ -752,9 +793,11 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
                         }
                         current_args = flat;
                     } else {
+                        drop(new_args_root);
                         current_args = new_args;
                     }
                 } else {
+                    drop(new_args_root);
                     current_args = new_args;
                 }
             }
@@ -834,13 +877,19 @@ fn bind_fn_params_impl(
 }
 
 /// Eval a function body, propagating Recur up (does not catch it).
+///
+/// The parameters are bound in the top frame of `env`; a direct final `loop`
+/// may retire the ones it shadows (see `special::eval_fn_tail`).
 #[cfg(not(feature = "no-gc"))]
 fn eval_body_recur_fn(body: &[cljrs_reader::Form], env: &mut Env) -> EvalResult {
-    let mut result = Value::Nil;
-    for form in body {
-        result = eval(form, env)?;
+    let Some((last, init)) = body.split_last() else {
+        return Ok(Value::Nil);
+    };
+    for form in init {
+        eval(form, env)?;
     }
-    Ok(result)
+    let param_frame = env.frames.len() - 1;
+    crate::interp::special::eval_fn_tail(last, env, param_frame)
 }
 
 /// Evaluate the body in scratch, then transfer returned backing scopes to the
@@ -1138,16 +1187,78 @@ pub fn eval_swap_bang(mut args: Vec<Value>, env: &mut Env) -> EvalResult {
             )));
         }
     };
+    let mut inputs = vec![atom_val.clone(), f.clone()];
+    inputs.extend(args.iter().cloned());
+    let _inputs_root = crate::env::gc_roots::root_values(&inputs);
+    loop {
+        let previous_payload = atom.get().snapshot();
+        let old_val = previous_payload.value.clone();
+        let _old_root = crate::env::gc_roots::root_value(&old_val);
+        let mut call_args = vec![old_val.clone()];
+        call_args.extend(args.iter().cloned());
+        let new_val = crate::env::apply::apply_value(&f, call_args, env)?;
+        let _new_root = crate::env::gc_roots::root_value(&new_val);
+        validate_atom_value(&atom, &new_val, env)?;
+        // Even isolate-local atoms have concurrent writers when the update function
+        // parks or yields on a fiber. Retry instead of overwriting their newer value.
+        if atom.get().compare_and_set(&old_val, new_val.clone()) {
+            fire_watches(&atom.get().watches, &atom_val, &old_val, &new_val, env);
+            check_watch_error()?;
+            drop(_new_root);
+            return Ok(new_val);
+        }
+    }
+}
+
+/// Execute `compare-and-set!` with already-evaluated args:
+/// `[atom, expected, new-val]`.
+///
+/// Mirrors Clojure's `Atom.compareAndSet`: the candidate is validated first
+/// (a rejected candidate throws and leaves the atom untouched), the store is a
+/// single compare-and-set against the snapshot that matched `expected`, and
+/// watches fire with that committed `old -> new` transition only on success.
+/// Validator and watch callbacks run outside the atom's storage lock.
+pub fn eval_compare_and_set_bang(args: Vec<Value>, env: &mut Env) -> EvalResult {
+    if args.len() != 3 {
+        return Err(EvalError::Arity {
+            name: "compare-and-set!".into(),
+            expected: "3".into(),
+            got: args.len(),
+        });
+    }
+    let atom_val = args[0].clone();
+    let atom = match &atom_val {
+        Value::Atom(a) => a.clone(),
+        // shared-atoms carry no validator or watches; the builtin's lock-free
+        // CAS is already the whole protocol.
+        Value::SharedAtom(_) => {
+            return crate::builtins::builtins::builtin_compare_and_set(&args)
+                .map_err(crate::env::error::value_error_to_eval_error);
+        }
+        v => {
+            return Err(EvalError::Runtime(format!(
+                "compare-and-set! requires an atom, got {}",
+                v.type_name()
+            )));
+        }
+    };
+    let _inputs_root = crate::env::gc_roots::root_values(&args);
+    let expected = &args[1];
+    let new_val = args[2].clone();
+    validate_atom_value(&atom, &new_val, env)?;
     let previous_payload = atom.get().snapshot();
     let old_val = previous_payload.value.clone();
-    let mut call_args = vec![old_val.clone()];
-    call_args.extend(args);
-    let new_val = crate::env::apply::apply_value(&f, call_args, env)?;
-    validate_atom_value(&atom, &new_val, env)?;
-    let new_val = atom.get().reset(new_val);
+    let _old_root = crate::env::gc_roots::root_value(&old_val);
+    // Compare against `expected` by identity (Clojure's CAS contract; never
+    // realizes lazy values or runs user code), then commit against the exact
+    // snapshot so the notified transition is the one stored.
+    let matches_expected = old_val.identical(expected);
+    if !matches_expected || !atom.get().compare_and_set(&old_val, new_val.clone()) {
+        return Ok(Value::Bool(false));
+    }
     fire_watches(&atom.get().watches, &atom_val, &old_val, &new_val, env);
     check_watch_error()?;
-    Ok(new_val)
+    Ok(Value::Bool(true))
 }
 
 /// Execute `volatile!` with already-evaluated args: `[init-val]`.
@@ -1417,6 +1528,8 @@ pub fn eval_atom(args: Vec<Value>, env: &mut Env) -> EvalResult {
             got: 0,
         });
     };
+    // The validator below runs user code with GC safepoints.
+    let _args_root = crate::env::gc_roots::root_values(&args);
     let initial = initial.clone();
 
     // Parse keyword options; unknown keys / nil keys are ignored.

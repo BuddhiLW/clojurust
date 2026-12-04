@@ -969,6 +969,7 @@ version = "0.1.0"
 dependencies = [
  "cljrs-reader",
  "gix",
+ "libc",
  "pgp",
  "russh",
  "ssh-key 0.6.7",

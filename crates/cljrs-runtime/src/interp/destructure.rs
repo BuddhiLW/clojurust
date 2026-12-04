@@ -1,6 +1,5 @@
 //! Sequential and associative destructuring for `let*`, `fn*`, and `loop*`.
 
-use crate::builtins::form::form_to_value;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -149,7 +148,7 @@ pub fn value_to_seq_vec(val: &Value) -> ValueResult<Vec<Value>> {
 /// `pattern` is a flat `[key val key val ...]` slice from `FormKind::Map`.
 ///
 /// Supports:
-/// - `:keys [a b c]`   — bind symbols from keyword keys `:a`, `:b`, `:c`
+/// - `:keys [a :b c]`  — bind locals from keyword keys `:a`, `:b`, `:c`
 /// - `:strs [a b]`     — bind symbols from string keys `"a"`, `"b"`
 /// - `:syms [a b]`     — bind symbols from symbol keys `'a`, `'b`
 /// - `:as name`        — bind the whole value to `name`
@@ -202,7 +201,7 @@ pub fn bind_associative(pattern: &[Form], val: &Value, env: &mut Env) -> EvalRes
 
         // A `:keys`/`:strs`/`:syms` keyword may itself be namespace-qualified
         // (`:person/keys [a b]`), supplying a default namespace for every
-        // unqualified symbol in its vector; an individual symbol's own
+        // unqualified entry in its vector; an individual entry's own
         // namespace (`ui/dest`) takes precedence over that default.
         let directive_ns = if let FormKind::Keyword(kw) = &k.kind {
             Keyword::parse(kw).namespace
@@ -219,41 +218,33 @@ pub fn bind_associative(pattern: &[Form], val: &Value, env: &mut Env) -> EvalRes
             FormKind::Keyword(_) if directive_name == "keys" => {
                 if let FormKind::Vector(syms) = &v.kind {
                     for sym_form in syms {
-                        // Clojure also accepts keywords here: `{:keys [:a ::b]}`
-                        // binds `a` and `b`, the auto-resolved `::b` against the
-                        // current namespace.
-                        let key_sym = match &sym_form.kind {
-                            FormKind::Symbol(sym) => Some(sym.clone()),
-                            FormKind::Keyword(kw) => Some(kw.clone()),
-                            FormKind::AutoKeyword(kw) => Some(
-                                env.globals
-                                    .resolve_auto_keyword(&env.current_ns, kw)
-                                    .map_err(EvalError::Runtime)?,
-                            ),
-                            _ => None,
-                        };
-                        if let Some(sym) = &key_sym {
-                            let parsed = Symbol::parse(sym);
-                            let key =
-                                match parsed.namespace.clone().or_else(|| directive_ns.clone()) {
-                                    Some(ns) => {
-                                        Value::keyword(Keyword::qualified(ns, parsed.name.clone()))
-                                    }
-                                    None => Value::keyword(Keyword::simple(parsed.name.clone())),
-                                };
-                            let mut bound_val = get_val(&key);
-                            if let Some(d) = defaults.get(parsed.name.as_ref()) {
-                                // Evaluated whether or not the key was present:
-                                // Clojure's `(get m :k default)` evaluates its
-                                // third argument eagerly, so a throwing or
-                                // side-effecting default must still fire here.
-                                let dv = crate::interp::eval::eval_unscoped(&d.clone(), env)?;
-                                if matches!(bound_val, Value::Nil) {
-                                    bound_val = dv;
-                                }
+                        let parsed = match &sym_form.kind {
+                            FormKind::Symbol(sym) | FormKind::Keyword(sym) => Symbol::parse(sym),
+                            FormKind::AutoKeyword(sym) => {
+                                let resolved = env
+                                    .globals
+                                    .resolve_auto_keyword(&env.current_ns, sym)
+                                    .map_err(EvalError::Runtime)?;
+                                Symbol::parse(&resolved)
                             }
-                            env.bind(parsed.name.clone(), bound_val);
+                            _ => continue,
+                        };
+                        let key = match parsed.namespace.clone().or_else(|| directive_ns.clone()) {
+                            Some(ns) => Value::keyword(Keyword::qualified(ns, parsed.name.clone())),
+                            None => Value::keyword(Keyword::simple(parsed.name.clone())),
+                        };
+                        let mut bound_val = get_val(&key);
+                        if let Some(d) = defaults.get(parsed.name.as_ref()) {
+                            // Evaluated whether or not the key was present:
+                            // Clojure's `(get m :k default)` evaluates its
+                            // third argument eagerly, so a throwing or
+                            // side-effecting default must still fire here.
+                            let dv = crate::interp::eval::eval_unscoped(&d.clone(), env)?;
+                            if matches!(bound_val, Value::Nil) {
+                                bound_val = dv;
+                            }
                         }
+                        env.bind(parsed.name.clone(), bound_val);
                     }
                 }
             }
@@ -318,7 +309,9 @@ pub fn bind_associative(pattern: &[Form], val: &Value, env: &mut Env) -> EvalRes
                 // Regular {binding-form lookup-key} pair.
                 // In Clojure map destructuring {a :x}, the key position is the
                 // binding target and the value position is the lookup key.
-                let lookup_key = form_to_value(v)?;
+                // The lookup key is an EXPRESSION (`{v (identity :value)}`), so
+                // evaluate it; literals evaluate to themselves.
+                let lookup_key = crate::interp::eval::eval_unscoped(&v.clone(), env)?;
                 let mut bound_val = get_val(&lookup_key);
                 // Apply defaults for simple symbol bindings.
                 if let FormKind::Symbol(sym) = &k.kind
