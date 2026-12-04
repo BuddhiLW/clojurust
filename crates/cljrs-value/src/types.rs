@@ -1069,6 +1069,15 @@ pub type NativeFnPtr = fn(&[Value]) -> crate::error::ValueResult<Value>;
 /// pointers and closures that capture state.
 pub type NativeFnFunc = Arc<dyn Fn(&[Value]) -> crate::error::ValueResult<Value>>;
 
+/// A native callable that may take ownership of its argument slots.
+///
+/// The caller owns a fixed, GC-rooted argument buffer and lends it mutably.
+/// The callee may move a value out (into storage it roots itself) and leave
+/// `Value::Nil` behind, so the caller's frame no longer pins it — e.g. so
+/// `reduce` does not retain the consumed head of a lazy sequence. The slice
+/// cannot be resized, so the caller's root stays valid.
+pub type NativeConsumingFn = Arc<dyn Fn(&mut [Value]) -> crate::error::ValueResult<Value>>;
+
 #[derive(Clone, Debug)]
 pub enum Arity {
     Fixed(usize),
@@ -1085,6 +1094,10 @@ pub struct NativeFn {
     pub captures: Arc<[Value]>,
     /// Optional adapter that marshals owned inputs and offloads native work.
     pub blocking_func: Option<NativeFnFunc>,
+    /// Optional entry point that may retire argument slots it consumes (see
+    /// [`NativeConsumingFn`]). Callers that own a rooted argument buffer use
+    /// it in preference to `func`; `func` stays a borrowing equivalent.
+    pub consuming_func: Option<NativeConsumingFn>,
 }
 
 impl NativeFn {
@@ -1094,6 +1107,7 @@ impl NativeFn {
             name: name.into(),
             arity,
             blocking_func: None,
+            consuming_func: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
@@ -1116,6 +1130,7 @@ impl NativeFn {
             name: name.into(),
             arity,
             blocking_func: None,
+            consuming_func: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
@@ -1140,6 +1155,27 @@ impl NativeFn {
         let shared = captures.clone();
         let mut native = Self::with_closure(name, arity, move |args| func(&shared, args));
         native.captures = captures;
+        native
+    }
+
+    /// Create a native function that may consume its argument slots.
+    ///
+    /// `consuming_func` is used when the caller owns a rooted argument buffer.
+    /// Borrowing callers go through `func`, which copies the arguments into a
+    /// scratch buffer first: the caller's own slots keep every argument alive,
+    /// so retiring the copies is harmless there.
+    pub fn consuming(
+        name: impl Into<Arc<str>>,
+        arity: Arity,
+        func: fn(&mut [Value]) -> crate::ValueResult<Value>,
+    ) -> Self {
+        let mut native = Self::with_closure(name, arity, move |args| func(&mut args.to_vec()));
+        native.consuming_func = Some(Arc::new(move |args| {
+            crate::parking::catch_cancelled(|| {
+                crate::realization::catch(|| func(args))
+                    .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+            })?
+        }));
         native
     }
 
@@ -1221,6 +1257,11 @@ pub struct CljxFnArity {
     /// `lazy-seq` wraps a thunk, or a closure is copied) does not deep-copy
     /// its body.
     pub body: Arc<[Form]>,
+    /// Whether this arity's GC allocation is charged for `body`. False when
+    /// the body is shared with other closures instantiated from the same
+    /// source site and one of them already paid for it, so that creating N
+    /// closures accounts one body rather than N.
+    pub charge_body: bool,
     /// Destructuring patterns: (param_index, original_form).
     /// After binding the gensym'd param, these patterns are applied
     /// via `bind_pattern` to destructure the value.
@@ -1244,8 +1285,7 @@ impl CljxFnArity {
         // params Vec buffer (Arc<str> pointers; the str data is shared, skip it)
         self.params.capacity() * mem::size_of::<Arc<str>>()
         // body: the dominant consumer — Form AST trees stored inline
-        + self.body.len() * mem::size_of::<Form>()
-        + self.body.iter().map(|f| f.heap_size()).sum::<usize>()
+        + self.body_heap_size()
         // destructure_params
         + self.destructure_params.capacity() * mem::size_of::<(usize, Form)>()
         + self.destructure_params.iter().map(|(_, f)| f.heap_size()).sum::<usize>()
@@ -1254,6 +1294,16 @@ impl CljxFnArity {
             .map_or(0, |f| mem::size_of::<Form>() + f.heap_size())
         // param_hints (Copy elements, no nested heap)
         + self.param_hints.capacity() * mem::size_of::<Option<TypeHint>>()
+    }
+
+    /// Heap bytes charged for `body`: its full syntax tree, or 0 when another
+    /// closure sharing the same body already pays for it (`charge_body`).
+    pub fn body_heap_size(&self) -> usize {
+        if !self.charge_body {
+            return 0;
+        }
+        self.body.len() * mem::size_of::<Form>()
+            + self.body.iter().map(|f| f.heap_size()).sum::<usize>()
     }
 }
 
@@ -1375,8 +1425,10 @@ impl cljrs_gc::Trace for BoundFn {
 
 /// A deferred computation that produces a `Value` when forced.
 pub trait Thunk: std::fmt::Debug + cljrs_gc::Trace {
-    /// Errors other than `crate::ValueError::Cancelled` are cached as their message.
-    /// A thunk interrupted by fiber cancellation must return
+    /// A `crate::ValueError::Thrown` error is cached as the thrown value, so
+    /// every reader sees the original exception (`ex-message`, `ex-data`).
+    /// Other errors except `crate::ValueError::Cancelled` are cached as their
+    /// message. A thunk interrupted by fiber cancellation must return
     /// `crate::ValueError::Cancelled`, so the cell stays pending for other readers.
     fn force(&self) -> crate::ValueResult<Value>;
 }
@@ -1455,6 +1507,9 @@ pub enum LazySeqState {
     Forced(Value),
     /// Thunk evaluation failed; error message is cached.
     Error(String),
+    /// Thunk evaluation threw a Clojure value (`throw` / `ex-info`); the
+    /// thrown value is cached so every reader re-throws the same exception.
+    Thrown(Value),
 }
 
 /// A lazy sequence that caches its result and retries interrupted realizations.
@@ -1491,7 +1546,9 @@ impl LazySeq {
 
     /// Realize a sequence with explicit errors, including unsafe carrier waits.
     /// A rejected wait does not change the thunk or its realization state.
-    /// Cached and ordinary errors are `crate::ValueError::Other`; a thunk cancelled
+    /// A thrown Clojure value (fresh or cached) is `crate::ValueError::Thrown`
+    /// with the original value; other cached and ordinary errors are
+    /// `crate::ValueError::Other`; a thunk cancelled
     /// with its fiber returns `crate::ValueError::Cancelled` and stays pending.
     pub fn try_realize(&self) -> crate::ValueResult<Value> {
         let owner = Realizer::current();
@@ -1506,6 +1563,12 @@ impl LazySeq {
                     return Ok(value);
                 }
                 LazySeqState::Error(error) => return Err(crate::ValueError::Other(error.clone())),
+                LazySeqState::Thrown(thrown) => {
+                    let thrown = thrown.clone();
+                    drop(state);
+                    crate::publish::read_slot(self as *const _ as usize, 0);
+                    return Err(crate::ValueError::Thrown(thrown));
+                }
                 LazySeqState::Realizing { owner: active, .. } => {
                     if *active == owner {
                         return Ok(Value::Nil);
@@ -1545,12 +1608,18 @@ impl LazySeq {
                 drop(guard);
                 return Err(crate::ValueError::Cancelled);
             }
+            Err(crate::ValueError::Thrown(thrown)) => {
+                let thrown = crate::publish::publish_for_owner(thrown, self as *const _ as usize);
+                *self.state.lock().unwrap() = LazySeqState::Thrown(thrown.clone());
+                Err(crate::ValueError::Thrown(thrown))
+            }
             Err(error) => {
                 let message = thunk_error_message(error);
                 *self.state.lock().unwrap() = LazySeqState::Error(message.clone());
                 Err(crate::ValueError::Other(message))
             }
         };
+        let published = matches!(result, Ok(_) | Err(crate::ValueError::Thrown(_)));
         drop(thunk);
         #[cfg(feature = "no-gc")]
         cljrs_gc::region::AllocationOwner::for_address(self as *const _ as usize).set_slot(
@@ -1559,7 +1628,7 @@ impl LazySeq {
             &Default::default(),
         );
         guard.lazy = None;
-        if result.is_ok() {
+        if published {
             crate::publish::read_slot(self as *const _ as usize, 0);
         }
         self.ready.notify_all();
@@ -1567,12 +1636,13 @@ impl LazySeq {
     }
 
     /// Return the cached error message, if the thunk failed.
+    /// For a cached thrown value this is the value's display form.
     pub fn error(&self) -> Option<String> {
         let guard = self.state.lock().unwrap();
-        if let LazySeqState::Error(e) = &*guard {
-            Some(e.clone())
-        } else {
-            None
+        match &*guard {
+            LazySeqState::Error(e) => Some(e.clone()),
+            LazySeqState::Thrown(v) => Some(v.to_string()),
+            _ => None,
         }
     }
 }
@@ -1618,7 +1688,7 @@ impl cljrs_gc::Trace for LazySeq {
             match &*state {
                 LazySeqState::Pending(thunk) => thunk.trace(visitor),
                 LazySeqState::Realizing { thunk, .. } => thunk.trace(visitor),
-                LazySeqState::Forced(v) => v.trace(visitor),
+                LazySeqState::Forced(v) | LazySeqState::Thrown(v) => v.trace(visitor),
                 LazySeqState::Error(_) => {}
             }
         }
@@ -1734,6 +1804,8 @@ impl cljrs_gc::Trace for Volatile {
 /// Internal state of a delay cell.
 pub enum DelayState {
     Error(String),
+    /// The thunk threw a Clojure value; it is cached and re-thrown as is.
+    Thrown(Value),
     Pending(Rc<dyn Thunk>),
     Realizing {
         owner: Realizer,
@@ -1771,6 +1843,12 @@ impl Delay {
                     return Ok(value);
                 }
                 DelayState::Error(e) => return Err(crate::ValueError::Other(e.clone())),
+                DelayState::Thrown(thrown) => {
+                    let thrown = thrown.clone();
+                    drop(state);
+                    crate::publish::read_slot(self as *const _ as usize, 0);
+                    return Err(crate::ValueError::Thrown(thrown));
+                }
                 DelayState::Realizing { owner: active, .. } => {
                     if *active == owner {
                         return Err(crate::ValueError::Other(
@@ -1810,13 +1888,18 @@ impl Delay {
                 drop(guard);
                 return Err(crate::ValueError::Cancelled);
             }
-            Err(error) => Err(thunk_error_message(error)),
+            Err(crate::ValueError::Thrown(thrown)) => Err(crate::ValueError::Thrown(
+                crate::publish::publish_for_owner(thrown, self as *const _ as usize),
+            )),
+            Err(error) => Err(crate::ValueError::Other(thunk_error_message(error))),
         };
         *self.state.lock().unwrap() = match &result {
             Ok(value) => DelayState::Forced(value.clone()),
-            Err(error) => DelayState::Error(error.clone()),
+            Err(crate::ValueError::Thrown(thrown)) => DelayState::Thrown(thrown.clone()),
+            Err(crate::ValueError::Other(error)) => DelayState::Error(error.clone()),
+            Err(_) => unreachable!("delay errors are Thrown or Other"),
         };
-        let result = result.map_err(crate::ValueError::Other);
+        let published = matches!(result, Ok(_) | Err(crate::ValueError::Thrown(_)));
         drop(thunk);
         #[cfg(feature = "no-gc")]
         cljrs_gc::region::AllocationOwner::for_address(self as *const _ as usize).set_slot(
@@ -1825,7 +1908,7 @@ impl Delay {
             &Default::default(),
         );
         guard.delay = None;
-        if result.is_ok() {
+        if published {
             crate::publish::read_slot(self as *const _ as usize, 0);
         }
         self.ready.notify_all();
@@ -1836,7 +1919,7 @@ impl Delay {
     pub fn is_realized(&self) -> bool {
         matches!(
             &*self.state.lock().unwrap(),
-            DelayState::Forced(_) | DelayState::Error(_)
+            DelayState::Forced(_) | DelayState::Error(_) | DelayState::Thrown(_)
         )
     }
 }
@@ -1882,6 +1965,7 @@ impl cljrs_gc::Trace for Delay {
             match &*state {
                 DelayState::Pending(thunk) => thunk.trace(visitor),
                 DelayState::Realizing { thunk, .. } => thunk.trace(visitor),
+                DelayState::Thrown(v) => v.trace(visitor),
                 DelayState::Error(_) => {}
                 DelayState::Forced(v) => v.trace(visitor),
             }

@@ -551,6 +551,7 @@ pub struct CljxFnArity {
     pub params: Vec<Arc<str>>,        // positional param names
     pub rest_param: Option<Arc<str>>, // name after & (if any)
     pub body: Arc<[Form]>,            // forms in this arity's body (shared by clones)
+    pub charge_body: bool,            // false when another closure from the same site pays for `body`
     pub param_hints: Vec<Option<TypeHint>>, // primitive type hint per param (^long, …)
     pub rest_hint: Option<TypeHint>,         // hint on the rest param (rarely used)
     // (also: destructure_params, destructure_rest, ir_arity_id)
@@ -568,6 +569,12 @@ pub struct CljxFn {
     pub self_ptr: Option<GcPtr<CljxFn>>, // back-pointer for named-fn pointer identity (issue #194)
 }
 ```
+
+`CljxFnArity::heap_size()` is what `CljxFn::gc_size_extra` charges per arity;
+`body_heap_size()` is its body share, which is 0 when `charge_body` is false.
+Closures re-instantiated from one `fn` source site share their body `Arc`, and
+only the first is charged for it (see `ExpansionCache::claim_function_body_charge`
+in `cljrs-reader`), so N closures account one body, not N.
 
 `is_async` is set by the interpreter when a `fn`/`defn` carries `^:async` (or an
 `{:async true}` attr-map). `CljxFn::new` defaults it to `false`;
@@ -682,6 +689,7 @@ pub enum LazySeqState {
     Realizing { owner: Realizer, thunk: Rc<dyn Thunk> },
     Forced(Value),
     Error(String),
+    Thrown(Value), // thunk threw a Clojure value; cached and traced
 }
 pub struct LazySeq { pub state: TrackedMutex<LazySeqState> }
 impl LazySeq {
@@ -698,8 +706,13 @@ The realization state retains the traced thunk while user code runs without the 
 Other fibers wait for the result. Cancellation or a panic restores `Pending` and wakes waiters so another reader can retry.
 A thunk reports cancellation as `ValueError::Cancelled`, which is returned typed and never
 cached; returning an error (rather than unwinding) keeps a caller's locks unpoisoned.
+A thunk error of `ValueError::Thrown(v)` (a Clojure `throw` / `ex-info`) is published like a
+forced result, cached as `Thrown(v)`, and returned as `ValueError::Thrown(v)` to this and
+every later reader, so `catch` sees the original exception with its `ex-data`.
 Any other thunk error is cached as its message and returned as `ValueError::Other`, so a
 real exception raised during cancellation cleanup is still an ordinary, catchable error.
+`LazySeq::error()` reports a cached thrown value by its display form. `Delay` caches
+failures the same way.
 
 `Realizer` identifies both monitor owners and realization owners.
 `ensure_can_wait` rejects a carrier wait on a fiber that needs the same thread to resume.
@@ -835,6 +848,7 @@ pub enum DelayState {
     Realizing { owner: Realizer, thunk: Rc<dyn Thunk> },
     Forced(Value),
     Error(String),
+    Thrown(Value), // as LazySeqState::Thrown
 }
 pub struct Delay { pub state: TrackedMutex<DelayState> }
 impl Delay {
@@ -1164,6 +1178,22 @@ It must convert results after the worker returns.
 checks arity and rejects a missing adapter before execution.
 Typed interop exports install an adapter that enforces `Send + 'static` for worker inputs and outputs.
 Ordinary `func` calls retain their original behavior.
+
+## Consuming native functions
+
+`NativeFn` also has an optional `consuming_func: Option<NativeConsumingFn>` field,
+where `NativeConsumingFn = Arc<dyn Fn(&mut [Value]) -> ValueResult<Value>>`.
+Every other constructor leaves it empty; struct literals must set it (usually `None`).
+
+`NativeFn::consuming(name, arity, func: fn(&mut [Value]) -> ValueResult<Value>) -> NativeFn`
+registers a function that may take ownership of argument slots. A caller that owns a
+fixed, GC-rooted argument buffer (the runtime's `apply_value`) lends it mutably; the
+callee may move a value into storage it roots itself and leave `Value::Nil` behind, so
+the caller's frame stops pinning it (core `reduce` retires its collection so a consumed
+lazy prefix is collectable). The slice cannot be resized, so the caller's root stays
+valid. `func` is a borrowing adapter that copies the arguments first; there the caller's
+own slots keep everything alive. The property travels with the function object, so
+aliases keep it.
 
 In `no-gc` builds, `publish::publish_value` retains backing scopes at explicit program-lifetime boundaries.
 All values preserve identity and laziness; publication does not serialize them.
