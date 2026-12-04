@@ -701,8 +701,7 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
         // while this guard lives: it is dropped right after the body, before
         // a `recur` replaces the vector, and on an early return it drops
         // before `current_args` does.
-        let args_root =
-            unsafe { crate::env::gc_roots::root_values_unchecked(&current_args) };
+        let args_root = unsafe { crate::env::gc_roots::root_values_unchecked(&current_args) };
         handoff.take();
 
         // GC safepoint before entering function body
