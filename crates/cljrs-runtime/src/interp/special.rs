@@ -12,6 +12,8 @@ use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval};
+use crate::interp::method_impl::{MethodImpl, binds};
+use crate::interp::reify::eval_reify;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -2424,10 +2426,6 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
     Ok(Value::Protocol(GcPtr::new(proto)))
 }
 
-/// Build a `CljxFn` from the tail of a method-impl list: `(name [params] body...)`.
-/// `parts[0]` is the method name symbol (ignored here — caller handles it).
-/// `parts[1]` is the params vector.
-/// `parts[2..]` is the body.
 /// Bring a defrecord's FIELDS into scope in a method body, as
 /// `(let* [f (:f this) ...] body...)`.
 ///
@@ -2437,37 +2435,27 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
 /// fields as instance fields of the generated class, so they are simply in
 /// scope.
 ///
-/// A field whose name a PARAM already takes is skipped: the param shadows the
-/// field in Clojure, and binding it here would shadow the param instead.
+/// A field whose name a PARAM already takes, directly or by destructuring, is
+/// skipped: the param shadows the field in Clojure, and binding it here would
+/// shadow the param instead.
 /// Returns None when there is nothing to bind, or when the first param is not
 /// a plain symbol (a destructured `this` has no name to read the fields from).
-fn synth_field_scope(
+pub(super) fn synth_field_scope(
     params_form: &Form,
     fields: &[Arc<str>],
     mutable_fields: &[Arc<str>],
     body: &[Form],
 ) -> Option<Vec<Form>> {
-    let param_forms = match &params_form.kind {
-        FormKind::Vector(v) => v,
+    let param_forms = params_form.as_vector()?;
+    let this_name = match &param_forms.first()?.unmeta().kind {
+        FormKind::Symbol(s) => s.clone(),
         _ => return None,
     };
-    let this_name = match param_forms.first().map(|f| &f.kind) {
-        Some(FormKind::Symbol(s)) => s.clone(),
-        _ => return None,
-    };
-    let param_names: Vec<&str> = param_forms
-        .iter()
-        .filter_map(|f| match &f.kind {
-            FormKind::Symbol(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-
     let span = params_form.span.clone();
     let is_mut = |name: &str| mutable_fields.iter().any(|m| m.as_ref() == name);
     let mut bindings: Vec<Form> = Vec::new();
     for field in fields {
-        if param_names.contains(&field.as_ref()) {
+        if param_forms.iter().any(|p| binds(p, field)) {
             continue;
         }
         bindings.push(Form::new(FormKind::Symbol(field.to_string()), span.clone()));
@@ -2506,52 +2494,6 @@ fn synth_field_scope(
     ];
     let_forms.extend_from_slice(body);
     Some(vec![Form::new(FormKind::List(let_forms), span)])
-}
-
-fn build_impl_fn(
-    parts: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<Value> {
-    if parts.len() < 2 {
-        return Err(EvalError::Runtime(
-            "protocol method impl requires params and body".into(),
-        ));
-    }
-    // parts[1] should be the params vector.
-    let unshadowed = (!fields.is_empty())
-        .then(|| crate::interp::reify::unshadow_this(&parts[1]))
-        .flatten();
-    let params_form = unshadowed.as_ref().unwrap_or(&parts[1]);
-    let body = &parts[2..];
-    let scoped;
-    let body: &[Form] = if fields.is_empty() {
-        body
-    } else {
-        match synth_field_scope(params_form, fields, mutable_fields, body) {
-            Some(v) => {
-                scoped = v;
-                &scoped
-            }
-            None => body,
-        }
-    };
-    let arity = parse_arity(params_form, body)?;
-    let (closed_over_names, closed_over_vals) = env.all_local_bindings();
-    // A protocol method impl must NOT be a named fn: a name binds itself inside
-    // its own body, so `(-s [_ t] (-s inner t))` would call itself instead of the
-    // protocol function of the same name and recurse forever (malli's registries
-    // delegate this way).
-    let cljrs_fn = CljxFn::new(
-        None,
-        vec![arity],
-        closed_over_names,
-        closed_over_vals,
-        false,
-        Arc::clone(&env.current_ns),
-    );
-    Ok(Value::Fn(GcPtr::new_isolated(cljrs_fn)))
 }
 
 // ── binding ───────────────────────────────────────────────────────────────────
@@ -2652,8 +2594,11 @@ fn parse_field_specs(form: &Form, ctx: &str) -> EvalResult<Vec<(Arc<str>, bool)>
 /// live cells. It does NOT synthesise constructors or intern the type symbol —
 /// that sugar lives in the `deftype` bootstrap macro (`->T`, `(def T 'T)`), which
 /// is what makes deftype a particular case of a Clojure macro over this form.
+///
+/// With `:reify` in place of the field vector it makes an instance instead.
 fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     // (deftype* TypeName [field ...] :record? Proto (method [this] body) ...)
+    // (deftype* TypeName :reify Proto (method [this] body) ...)
     if args.len() < 2 {
         return Err(EvalError::Runtime(
             "deftype* requires a name and field vector".into(),
@@ -2663,8 +2608,9 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     // name reads, and deliberately not applied anywhere it would not belong.
     let (type_name, _) = require_sym_meta(args, 0, "deftype*", env)?;
     let type_tag = qualified_type_tag(&type_name, env);
-    if matches!(&args[1].unmeta().kind, FormKind::Keyword(k) if k == "reify") {
-        return crate::interp::reify::eval_reify_star(&type_tag, &args[2..], env);
+
+    if matches!(&args[1].kind, FormKind::Keyword(k) if k == "reify") {
+        return eval_reify(type_tag, &args[2..], env);
     }
 
     let specs = parse_field_specs(&args[1], "deftype*")?;
@@ -2690,11 +2636,11 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
         .register_type_fields(type_tag.clone(), kind, specs.into());
 
     // Register protocol/interface method impls, with the fields in scope in
-    // each body — same machinery as defrecord/reify. Mutable fields read
-    // through the live cell and are writable with `set!`.
+    // each body. Mutable fields read through the live cell and are writable
+    // with `set!`.
     register_impls_for_tag(&type_tag, impls, &field_names, &mutable_names, env)?;
-    // Return the minted tag so a caller can feed it straight to
-    // `make-type-instance`: one dataflow source for the tag.
+    // Return the minted tag: the `deftype` and `defrecord` macros feed it
+    // straight to `def`, so the tag has a single source.
     Ok(Value::string(type_tag.to_string()))
 }
 
@@ -2734,17 +2680,14 @@ fn resolve_protocol_sym(env: &Env, s: &str) -> Option<GcPtr<Protocol>> {
     }
 }
 
-/// Parse `Proto (method [params] body) ...` segments and register them under `type_tag`.
-/// Shared by `defrecord` and `reify`.
-pub(crate) fn register_impls_for_tag(
-    type_tag: &Arc<str>,
-    forms: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<()> {
-    let mut current_proto: Option<GcPtr<cljrs_value::Protocol>> = None;
-    let mut seen: HashSet<(Arc<str>, Arc<str>)> = HashSet::new();
+/// Parse `Proto (method [params] body) ...` segments, one entry per method.
+/// Shared by `deftype`, `defrecord` and `reify`.
+pub(super) fn parse_method_impls<'a>(
+    forms: &'a [Form],
+    env: &Env,
+) -> EvalResult<Vec<MethodImpl<'a>>> {
+    let mut current_proto: Option<GcPtr<Protocol>> = None;
+    let mut methods: Vec<MethodImpl<'_>> = Vec::new();
 
     for form in forms {
         match &form.unmeta().kind {
@@ -2774,33 +2717,29 @@ pub(crate) fn register_impls_for_tag(
                     Some(s) => Arc::from(s),
                     None => continue,
                 };
-                let mut fn_val = build_impl_fn(parts, fields, mutable_fields, env)?;
-                // Two bodies of one method in this form are overloads by arity
-                // (`(nth [this i] ..) (nth [this i nf] ..)`): merge them into
-                // one fn. A redefinition of the type starts afresh.
-                let overload_key = (proto.get().name.clone(), method_name.clone());
-                if !seen.insert(overload_key) {
-                    let prev = proto
-                        .get()
-                        .impls
-                        .lock()
-                        .unwrap()
-                        .get::<str>(type_tag)
-                        .and_then(|methods| methods.get(&method_name))
-                        .cloned();
-                    if let (Some(Value::Fn(prev)), Value::Fn(new)) = (prev, &fn_val) {
-                        let mut merged = prev.get().clone();
-                        merged.arities.extend(new.get().arities.iter().cloned());
-                        fn_val = Value::Fn(GcPtr::new(merged));
-                    }
-                }
-                proto
-                    .get()
-                    .set_implementation(type_tag.clone(), method_name, fn_val);
-                cljrs_value::bump_protocol_generation();
+                MethodImpl::add_body(&mut methods, proto, method_name, parts);
             }
             _ => {}
         }
+    }
+    Ok(methods)
+}
+
+/// Register the method impls in `forms` under `type_tag`.
+fn register_impls_for_tag(
+    type_tag: &Arc<str>,
+    forms: &[Form],
+    fields: &[Arc<str>],
+    mutable_fields: &[Arc<str>],
+    env: &mut Env,
+) -> EvalResult<()> {
+    for method in parse_method_impls(forms, env)? {
+        let fn_val = method.build_fn(fields, mutable_fields, env)?;
+        method
+            .protocol
+            .get()
+            .set_implementation(type_tag.clone(), method.name.clone(), fn_val);
+        cljrs_value::bump_protocol_generation();
     }
     Ok(())
 }

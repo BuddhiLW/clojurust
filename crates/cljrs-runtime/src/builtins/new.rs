@@ -52,6 +52,7 @@ fn construct_type(tag: &str, args: &[Value]) -> ValueResult<Value> {
         fields: immutable,
         mutable,
         kind,
+        methods: None,
     })))
 }
 

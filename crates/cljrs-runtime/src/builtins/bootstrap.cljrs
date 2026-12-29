@@ -2080,8 +2080,8 @@
 
 ;; reify: an anonymous instance whose methods close over the surrounding
 ;; lexical scope. One gensym'd tag per reify FORM, a fresh instance each time
-;; the form evaluates; `deftype* ... :reify` stores the referenced locals on
-;; that instance.
+;; the form evaluates. The impl fns belong to the instance, so each one keeps
+;; the locals of the evaluation that made it.
 (defmacro reify [& impls]
   `(deftype* ~(gensym "reify__") :reify ~@impls))
 

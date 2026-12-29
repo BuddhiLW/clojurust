@@ -1752,11 +1752,6 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
             builtin_make_type_instance_mut,
         ),
         (
-            "make-reify-instance",
-            Arity::Fixed(2),
-            builtin_make_reify_instance,
-        ),
-        (
             "make-record-instance",
             Arity::Fixed(2),
             crate::builtins::records::make_record_instance,
@@ -3936,6 +3931,7 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
             fields,
             mutable: ti.get().mutable.clone(),
             kind: ti.get().kind,
+            methods: ti.get().methods.clone(),
         }))));
     }
     let mut result = match coll {
@@ -4638,7 +4634,7 @@ pub fn nth(coll: &Value, index: &Value, default: Option<&Value>) -> ValueResult<
         // collection as the caller passed it (metadata included), the index,
         // and the not-found default when one was given.
         Value::TypeInstance(ti) => {
-            match crate::interp::host_methods::lookup_in_context(&ti.get().type_tag, "nth") {
+            match crate::interp::host_methods::lookup_in_context(ti.get(), "nth") {
                 Some(f) => {
                     let mut call_args = vec![original.clone(), index.clone()];
                     call_args.extend(default.cloned());
@@ -8282,8 +8278,13 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    let by_instance = args[1]
+        .instance_methods()
+        .is_some_and(|methods| methods.implements(&proto));
     let tag = type_tag_of(&args[1]);
-    Ok(Value::Bool(proto.get().implements_type(&tag)))
+    Ok(Value::Bool(
+        by_instance || proto.get().implements_type(&tag),
+    ))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8860,7 +8861,7 @@ fn builtin_use(args: &[Value]) -> ValueResult<Value> {
 // ── Records / reify ──────────────────────────────────────────────────────────
 
 /// `(make-type-instance type-tag-str fields-map)` — low-level constructor.
-/// Used by `defrecord` constructors and `reify` implementations.
+/// Used by `deftype` constructors.
 fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
     let type_tag = match &args[0] {
         Value::Str(s) => Arc::from(s.get().as_str()),
@@ -8887,27 +8888,10 @@ fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
         fields,
         mutable: None,
         // `deftype` only; `defrecord` uses make-record-instance and `reify`
-        // uses make-reify-instance, because the three differ in what they accept.
+        // builds its instance in `interp::reify`, because the three differ in
+        // what they accept.
         kind: DatatypeKind::Type,
-    })))
-}
-
-/// `(make-reify-instance type-tag fields-map)` -> a `reify` instance.
-///
-/// Identical in shape to `make-type-instance`; the difference is the KIND it
-/// records, which is what lets `with-meta` accept a `reify` and refuse a
-/// `deftype`. One builtin per datatype form, so the caller states which it
-/// meant instead of the runtime guessing from the gensym'd type tag.
-fn builtin_make_reify_instance(args: &[Value]) -> ValueResult<Value> {
-    let Value::TypeInstance(ti) = builtin_make_type_instance(args)? else {
-        unreachable!("make-type-instance returns a TypeInstance")
-    };
-    let inst = ti.get();
-    Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
-        type_tag: inst.type_tag.clone(),
-        fields: inst.fields.clone(),
-        mutable: None,
-        kind: DatatypeKind::Reify,
+        methods: None,
     })))
 }
 
@@ -8953,6 +8937,7 @@ fn builtin_make_type_instance_mut(args: &[Value]) -> ValueResult<Value> {
         fields,
         mutable: Some(cell),
         kind: DatatypeKind::Type,
+        methods: None,
     })))
 }
 

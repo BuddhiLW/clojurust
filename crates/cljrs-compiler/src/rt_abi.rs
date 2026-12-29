@@ -2127,6 +2127,7 @@ pub unsafe extern "C" fn rt_assoc(
                     fields,
                     mutable: ti.get().mutable.clone(),
                     kind: ti.get().kind,
+                    methods: ti.get().methods.clone(),
                 })),
                 meta,
             ))
@@ -5064,6 +5065,18 @@ pub unsafe extern "C" fn rt_call_ic(
             if let Some(impl_fn) = m.get(&method_sym) {
                 return invoke_boxed(&impl_fn, unsafe { collect_args(args, nargs as i64) });
             }
+        }
+
+        // A `reify` instance brings its own impls. They also vary per instance,
+        // so a type tag cannot stand for them in the cache. `rt_call` reports a
+        // method that the instance does not implement.
+        if let Some(methods) = dispatch_val.instance_methods()
+            && methods.implements(&pf_ref.protocol)
+        {
+            return match methods.get(&pf_ref.protocol, &pf_ref.method_name) {
+                Some(impl_fn) => invoke_boxed(impl_fn, unsafe { collect_args(args, nargs as i64) }),
+                None => unsafe { rt_call(callee, args, nargs) },
+            };
         }
 
         let generation = cljrs_value::protocol_generation();

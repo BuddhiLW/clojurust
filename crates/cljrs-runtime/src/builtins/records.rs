@@ -38,6 +38,7 @@ pub fn make_record_instance(args: &[Value]) -> ValueResult<Value> {
         // Mutable fields are deftype-only.
         mutable: None,
         kind: DatatypeKind::Record,
+        methods: None,
     })))
 }
 

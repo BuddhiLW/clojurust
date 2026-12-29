@@ -900,6 +900,8 @@ fn ser(v: &Value, b: &mut Budget) -> Result<SerializedValue, CloneError> {
         }
 
         // ── Records ──
+        // The methods of a reify instance are closures, which cannot cross.
+        Value::TypeInstance(p) if p.get().methods.is_some() => Err(not_shareable("reify instance")),
         Value::TypeInstance(p) => {
             let ti = p.get();
             b.charge(ti.type_tag.len())?;
@@ -1258,6 +1260,7 @@ pub fn deserialize(sv: SerializedValue) -> Value {
                 fields: MapValue::from_pairs(pairs),
                 mutable: None,
                 kind,
+                methods: None,
             }))
         }
 
