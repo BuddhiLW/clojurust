@@ -30,12 +30,14 @@ src/
                           embedded-source include_str! table
   string.rs               Native Rust implementations for clojure.string
   set.rs                  Native Rust implementations for clojure.set
+  math.rs                 Native Rust implementations for clojure.math
   io.rs                   Native Rust implementations for clojure.rust.io
                           (IoReader/IoWriter/StringReader); not built for wasm32
   edn.rs                  Native Rust implementations for clojure.edn; not built for wasm32
   clojure/
     string.cljrs          Clojure source for clojure.string (ns decl; natives pre-registered)
     set.cljrs             Clojure source for clojure.set   (ns decl; natives pre-registered)
+    math.cljrs            Clojure source for clojure.math  (E, PI, random; other fns pre-registered)
     template.cljrs        Pure Clojure implementation of clojure.template
     test.cljrs            Pure Clojure implementation of clojure.test
     walk.cljrs            Pure Clojure implementation of clojure.walk, preserving collection metadata
@@ -91,6 +93,7 @@ Each native module exposes its own registrar, called by `register()`:
 ```rust
 pub fn string::register(globals: &Arc<GlobalEnv>, ns: &str);
 pub fn set::register(globals: &Arc<GlobalEnv>, ns: &str);
+pub fn math::register(globals: &Arc<GlobalEnv>, ns: &str);
 pub fn io::register(globals: &Arc<GlobalEnv>, ns: &str);   // wasm32: absent
 pub fn edn::register(globals: &Arc<GlobalEnv>, ns: &str);  // wasm32: absent
 ```
@@ -105,6 +108,7 @@ the `IoReader`, `IoWriter`, and `StringReader` native object types.
 | `clojure.string` | `string.rs` + `clojure/string.cljrs` | Native Rust, loaded lazily |
 | `clojure.set` | `set.rs` + `clojure/set.cljrs` | Native Rust, loaded lazily |
 | `clojure.rust.io` | `io.rs` + `clojure/rust/io.cljrs` | Native Rust, loaded lazily; not built for wasm32 |
+| `clojure.math` | `math.rs` + `clojure/math.cljrs` | Native Rust, loaded lazily |
 | `clojure.test` | `clojure/test.cljrs` | Pure Clojure, loaded lazily |
 | `clojure.pprint` | `clojure/pprint.cljrs` | Pure Clojure, loaded lazily; data dispatch only, no `cl-format` |
 | `clojure.spec.alpha` | `clojure/spec/alpha.cljrs` | Pure Clojure, loaded lazily |
@@ -145,6 +149,15 @@ truthy argument turns the refusal into `false` instead of an error.
 
 Every path argument is a string. Guard: `tests/cljrs/cljrs/lang_test/rust_io.cljc`,
 which runs the same assertions on the JVM through `clojure.java.io`.
+
+### clojure.math functions
+
+Every var of Clojure 1.11's `clojure.math`, with the results of
+`java.lang.Math`: `round` takes ties toward positive infinity and saturates,
+`pow` of 1 and NaN is NaN, and the `-exact` functions throw on overflow. The
+transcendental functions come from the platform's math library, so their last
+digit can differ from the JVM's. `tests/fixtures/clojure_math.cljc` holds the
+checks and also runs on JVM Clojure.
 
 ### clojure.test exception assertions
 

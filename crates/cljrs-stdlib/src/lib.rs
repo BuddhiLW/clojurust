@@ -34,6 +34,7 @@ use cljrs_runtime::env::env::GlobalEnv;
 mod edn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod io;
+mod math;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
 mod set;
@@ -97,6 +98,10 @@ pub fn register(globals: &Arc<GlobalEnv>) {
     set::register(globals, "clojure.set");
     globals.register_builtin_source("clojure.set", CLOJURE_SET_SRC);
 
+    // clojure.math ─ same pattern.
+    math::register(globals, "clojure.math");
+    globals.register_builtin_source("clojure.math", CLOJURE_MATH_SRC);
+
     // clojure.template ─ pure Clojure, no native helpers.
     globals.register_builtin_source("clojure.template", CLOJURE_TEMPLATE_SRC);
 
@@ -121,9 +126,6 @@ pub fn register(globals: &Arc<GlobalEnv>) {
 
     // clojure.walk ─ pure Clojure, no native helpers.
     globals.register_builtin_source("clojure.walk", CLOJURE_WALK_SRC);
-
-    // clojure.math ─ pure Clojure over the Math statics.
-    globals.register_builtin_source("clojure.math", CLOJURE_MATH_SRC);
 
     // clojure.data ─ pure Clojure, no native helpers.
     globals.register_builtin_source("clojure.data", CLOJURE_DATA_SRC);

@@ -2319,7 +2319,7 @@ pub fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
     })?
 }
 
-fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
+pub fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
     match v {
         Value::Long(n) => Ok(*n as f64),
         Value::Double(f) => Ok(*f),
