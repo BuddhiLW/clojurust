@@ -8,11 +8,12 @@ mod bitops;
 // path matches the pre-merge `cljrs_runtime::builtins::builtins` path.
 #[allow(clippy::module_inception)]
 pub mod builtins;
+pub mod chunk;
 pub mod form;
 mod jvm_statics;
-pub(crate) mod new;
+mod new;
 mod process;
-mod records;
+pub mod records;
 mod regex;
 pub mod special;
 mod taps;

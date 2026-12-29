@@ -86,6 +86,35 @@ impl Protocol {
             drop(previous);
         }
     }
+    /// The tag whose impls serve a value tagged `tag`: the type itself, then
+    /// `Object` for a non-nil value (as on the JVM), then `default` for any
+    /// value, nil included (as in ClojureScript).
+    fn implementing_tag<'a>(impls: &HashMap<Arc<str>, MethodMap>, tag: &'a str) -> Option<&'a str> {
+        [
+            Some(tag),
+            (tag != "nil").then_some("Object"),
+            Some("default"),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|candidate| impls.contains_key(*candidate))
+    }
+
+    /// Resolve a method by type, with the fallbacks of `implementing_tag`.
+    pub fn lookup_implementation(&self, tag: &str, method: &str) -> Option<Value> {
+        let impls = self.impls.lock().unwrap();
+        let owner = Self::implementing_tag(&impls, tag)?;
+        let value = impls.get(owner)?.get(method)?.clone();
+        self.protect_implementation(owner, method);
+        Some(value)
+    }
+
+    /// Whether a type has an implementation, fallbacks included.
+    pub fn implements_type(&self, tag: &str) -> bool {
+        let impls = self.impls.lock().unwrap();
+        Self::implementing_tag(&impls, tag).is_some()
+    }
+
     /// Borrow a cached implementation without allocating a composite key.
     pub fn protect_implementation(&self, tag: &str, method: &str) {
         #[cfg(feature = "no-gc")]
@@ -1098,6 +1127,18 @@ pub struct NativeFn {
     /// [`NativeConsumingFn`]). Callers that own a rooted argument buffer use
     /// it in preference to `func`; `func` stays a borrowing equivalent.
     pub consuming_func: Option<NativeConsumingFn>,
+    /// Set when this callable is a compiled Clojure function, so that `apply`
+    /// can choose an arity without realizing the whole argument seq.
+    pub shape: Option<Arc<CompiledShape>>,
+}
+
+/// The arities of a compiled Clojure function.
+pub struct CompiledShape {
+    /// The widest fixed arity, if the function has one.
+    pub max_fixed: Option<usize>,
+    /// The variadic arity's required argument count, and an entry point taking
+    /// those arguments followed by the rest seq (or nil) as one value.
+    pub variadic: Option<(usize, NativeFnFunc)>,
 }
 
 impl NativeFn {
@@ -1108,12 +1149,12 @@ impl NativeFn {
             arity,
             blocking_func: None,
             consuming_func: None,
+            shape: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
                 crate::parking::catch_cancelled(|| {
-                    crate::realization::catch(|| func(args))
-                        .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                    crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
                 })?
             }),
         }
@@ -1131,12 +1172,12 @@ impl NativeFn {
             arity,
             blocking_func: None,
             consuming_func: None,
+            shape: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
                 crate::parking::catch_cancelled(|| {
-                    crate::realization::catch(|| func(args))
-                        .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                    crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
                 })?
             }),
         }
@@ -1172,8 +1213,7 @@ impl NativeFn {
         let mut native = Self::with_closure(name, arity, move |args| func(&mut args.to_vec()));
         native.consuming_func = Some(Arc::new(move |args| {
             crate::parking::catch_cancelled(|| {
-                crate::realization::catch(|| func(args))
-                    .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
             })?
         }));
         native
@@ -1190,8 +1230,7 @@ impl NativeFn {
         let mut native = Self::with_closure(name, arity, func);
         native.blocking_func = Some(Arc::new(move |args| {
             crate::parking::catch_cancelled(|| {
-                crate::realization::catch(|| blocking_func(args))
-                    .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                crate::realization::catch_value(|| blocking_func(args)).unwrap_or_else(Err)
             })?
         }));
         native
@@ -1535,6 +1574,10 @@ impl LazySeq {
             Ok(value) => value,
             // No error channel here: continue the cancellation as an unwind.
             Err(crate::ValueError::Cancelled) => crate::parking::resume_cancelled(),
+            #[cfg(panic = "unwind")]
+            Err(crate::ValueError::GasExhausted) => crate::realization::resume_exhausted(),
+            #[cfg(panic = "abort")]
+            Err(crate::ValueError::GasExhausted) => Value::Nil,
             Err(error) => {
                 // Infallible trait callers cannot return a transient wait
                 // error. Fail explicitly instead of silently losing data.
@@ -1603,10 +1646,10 @@ impl LazySeq {
             }
             // Cancellation is not the thunk's result: the guard returns it to
             // Pending for other readers, and the error propagates typed.
-            Err(crate::ValueError::Cancelled) => {
+            Err(error @ (crate::ValueError::Cancelled | crate::ValueError::GasExhausted)) => {
                 drop(thunk);
                 drop(guard);
-                return Err(crate::ValueError::Cancelled);
+                return Err(error);
             }
             Err(crate::ValueError::Thrown(thrown)) => {
                 let thrown = crate::publish::publish_for_owner(thrown, self as *const _ as usize);
@@ -1715,6 +1758,93 @@ impl cljrs_gc::Trace for CljxCons {
     fn trace(&self, visitor: &mut cljrs_gc::MarkVisitor) {
         self.head.trace(visitor);
         self.tail.trace(visitor);
+    }
+}
+
+// ── ChunkedCons ───────────────────────────────────────────────────────────────
+
+/// A seq over a realized array of elements (a chunk), followed by the rest of
+/// the seq.
+///
+/// Every view into one chunk shares its array, so stepping through it copies no
+/// elements, and native code can read a whole chunk as a slice. A view is never
+/// empty.
+#[derive(Debug, Clone)]
+pub struct ChunkedCons {
+    items: std::sync::Arc<[Value]>,
+    offset: usize,
+    rest: Value,
+}
+
+impl ChunkedCons {
+    /// A seq of `items` followed by `rest`. Returns `rest` itself when `items`
+    /// is empty.
+    pub fn seq(items: Vec<Value>, rest: Value) -> Value {
+        if items.is_empty() {
+            return rest;
+        }
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: items.into(),
+            offset: 0,
+            rest,
+        }))
+    }
+
+    pub fn head(&self) -> &Value {
+        &self.items[self.offset]
+    }
+
+    /// The elements left in this chunk, `head` included.
+    pub fn chunk(&self) -> &[Value] {
+        &self.items[self.offset..]
+    }
+
+    /// What follows this chunk: nil or a seq.
+    pub fn rest(&self) -> &Value {
+        &self.rest
+    }
+
+    /// The seq after `head`. Allocates a view while the chunk has more.
+    pub fn tail(&self) -> Value {
+        if self.offset + 1 == self.items.len() {
+            return self.rest.clone();
+        }
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: self.items.clone(),
+            offset: self.offset + 1,
+            rest: self.rest.clone(),
+        }))
+    }
+
+    /// The same chunk followed by `rest` instead, sharing the array.
+    pub fn with_rest(&self, rest: Value) -> Value {
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: self.items.clone(),
+            offset: self.offset,
+            rest,
+        }))
+    }
+}
+
+impl cljrs_gc::Trace for ChunkedCons {
+    #[cfg(feature = "no-gc")]
+    fn immutable_children(&self) -> bool {
+        true
+    }
+    fn trace(&self, visitor: &mut cljrs_gc::MarkVisitor) {
+        for item in self.items.iter() {
+            item.trace(visitor);
+        }
+        self.rest.trace(visitor);
+    }
+
+    fn gc_size_extra(&self) -> usize {
+        // The shared array is charged to the first view only.
+        if self.offset == 0 {
+            self.items.len() * mem::size_of::<Value>()
+        } else {
+            0
+        }
     }
 }
 
@@ -1883,10 +2013,10 @@ impl Delay {
                 self as *const _ as usize,
             )),
             // As for lazy seqs: the guard leaves the thunk Pending.
-            Err(crate::ValueError::Cancelled) => {
+            Err(error @ (crate::ValueError::Cancelled | crate::ValueError::GasExhausted)) => {
                 drop(thunk);
                 drop(guard);
-                return Err(crate::ValueError::Cancelled);
+                return Err(error);
             }
             Err(crate::ValueError::Thrown(thrown)) => Err(crate::ValueError::Thrown(
                 crate::publish::publish_for_owner(thrown, self as *const _ as usize),

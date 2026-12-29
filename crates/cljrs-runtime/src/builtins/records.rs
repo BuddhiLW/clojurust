@@ -41,6 +41,19 @@ pub fn make_record_instance(args: &[Value]) -> ValueResult<Value> {
     })))
 }
 
+/// Whether `map?` answers true, in every execution tier.
+///
+/// A `defrecord` is a map: its generated class implements `IPersistentMap`. A
+/// `deftype` or `reify` instance is not, however map-shaped its field table
+/// happens to be internally.
+pub fn is_map(v: &Value) -> bool {
+    match v.unwrap_meta() {
+        Value::Map(_) => true,
+        Value::TypeInstance(ti) => ti.get().kind.is_record(),
+        _ => false,
+    }
+}
+
 /// `(record? x)` -> true only for a `defrecord` instance.
 ///
 /// Reads through metadata: `(record? (with-meta r {:k 1}))` is true, as it is

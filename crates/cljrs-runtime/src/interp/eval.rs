@@ -101,11 +101,26 @@ pub(crate) fn eval_unscoped(form: &Form, env: &mut Env) -> EvalResult {
     ) {
         return eval_inner(form, env);
     }
-    cljrs_value::realization::catch(|| eval_inner(form, env)).unwrap_or_else(|message| {
-        Err(crate::env::error::value_error_to_eval_error(
-            cljrs_value::ValueError::Other(message),
-        ))
-    })
+    cljrs_value::realization::catch_value(|| eval_inner(form, env))
+        .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
+}
+
+/// Evaluate `forms` in order, keeping the values already produced rooted
+/// while later forms run.
+///
+/// A value returned by a call is not rooted by anything else, so collecting
+/// results straight into a `Vec` lets a collection during a later form free the
+/// earlier ones.
+pub(crate) fn eval_rooted(forms: &[Form], env: &mut Env) -> EvalResult<Vec<Value>> {
+    let mut vals = Vec::with_capacity(forms.len());
+    for form in forms {
+        let val = {
+            let _root = crate::env::gc_roots::root_values(&vals);
+            eval(form, env)?
+        };
+        vals.push(val);
+    }
+    Ok(vals)
 }
 
 fn eval_inner(form: &Form, env: &mut Env) -> EvalResult {

@@ -35,7 +35,7 @@ src/
   symbol.rs                      — Symbol { namespace, name }
   type_hint.rs                   — TypeHint enum (^long/^double/^longs/… primitive type tags) + from_tag/is_array/element
   native_object.rs               — NativeObject trait, NativeObjectBox wrapper, gc_native_object helper (Phase 9 interop)
-  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
+  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, ChunkedCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
   value.rs                       — Value enum (incl. SharedAtom, ByteBlob variants), MapValue, SetValue, TypeInstance, pr_str, PartialEq, ClojureHash, std::hash::Hash
   collections/
     mod.rs                       — re-exports all collection types
@@ -88,6 +88,7 @@ pub enum Value {
     // Lazy sequences (Phase 5)
     LazySeq(GcPtr<LazySeq>),   // deferred sequence; forced at most once
     Cons(GcPtr<CljxCons>),     // cons cell with lazy-capable tail
+    ChunkedCons(GcPtr<ChunkedCons>), // view into an array chunk, then the rest of the seq
     // Runtime objects
     Var(GcPtr<Var>),
     Atom(GcPtr<Atom>),
@@ -671,7 +672,7 @@ A renamed name is *not* also referred under its original name, matching
 against what core actually defines, and rejecting two names that collide on
 one local name, happens once in `GlobalEnv::set_refer_clojure_filter`.
 
-### `Thunk` / `LazySeq` / `CljxCons` (Phase 5)
+### `Thunk` / `LazySeq` / `CljxCons` / `ChunkedCons` (Phase 5)
 
 ```rust
 pub trait Thunk: std::fmt::Debug + cljrs_gc::Trace {
@@ -699,7 +700,20 @@ impl LazySeq {
     pub fn error(&self) -> Option<String>;
 }
 pub struct CljxCons { pub head: Value, pub tail: Value }
+
+pub struct ChunkedCons { /* shared array, offset, rest */ }
+impl ChunkedCons {
+    pub fn seq(items: Vec<Value>, rest: Value) -> Value; // `rest` when items is empty
+    pub fn head(&self) -> &Value;
+    pub fn chunk(&self) -> &[Value];                     // elements left, head included
+    pub fn rest(&self) -> &Value;                        // what follows the chunk
+    pub fn tail(&self) -> Value;                         // seq after head
+    pub fn with_rest(&self, rest: Value) -> Value;       // same array, new rest
+}
 ```
+
+A chunked seq is a `ChunkedCons`: views into one chunk share its array, so stepping copies
+no elements and native code reads a chunk as a slice. A view is never empty.
 
 `Thunk` implementations live in `cljrs-runtime`, so this crate needs no evaluator dependency.
 The realization state retains the traced thunk while user code runs without the cell lock.
@@ -1145,6 +1159,15 @@ The boundary catches only that payload. Ordinary panics and fiber cancellation c
 The evaluator and compiler ABI also install realization boundaries.
 Rust embedders can use `realization::catch(|| format!("{value}"))` for fallible printing.
 
+`realization::resume_exhausted` starts an unwind when a Rust trait cannot
+return an error. `realization::catch_value` catches this unwind and returns
+`ValueError::GasExhausted`.
+
+`realization::with_work(charge, operation)` installs a traversal checkpoint
+for the duration of an operation. The operation must support a safe unwind.
+The `charge` function must return a status without unwinding. The runtime
+suspends the current traversal checkpoint during a lazy sequence callback.
+
 `realization::check_stack()` fails through the same payload when the running fiber is within
 `cljrs_gc::fiber::NATIVE_STACK_MARGIN` of its guard page. `Value`'s `PartialEq`, `ClojureHash`,
 `Ord`, and `pr_str` call it on entry, so printing, comparing, or hashing deeply nested data on a
@@ -1230,6 +1253,13 @@ Scalar vectors maintain a summary so ownership tracing skips their elements.
 Unobserved future failures warn on drop, including resource failures. Internal thread delivery futures count as observed.
 Bounded invocations retain their original allocation rules.
 
+`NativeFn::shape: Option<Arc<CompiledShape>>` is set on a compiled Clojure
+closure (IR, JIT or AOT) so that `apply` can choose an arity without realizing
+its whole argument seq; struct literals for Rust callables set it to `None`.
+`CompiledShape { max_fixed: Option<usize>, variadic: Option<(usize, NativeFnFunc)> }`
+holds the widest fixed arity, and the variadic arity's required count with an
+entry point that takes `(fixed…, rest)`.
+
 `NativeFn::captures: Arc<[Value]>` records managed values retained by a Rust callable.
 `NativeFn::diagnostic_id: cljrs_gc::fiber::NativeDiagnosticId` caches the function's
 watchdog name id; struct literals set it to `Default::default()`.
@@ -1307,7 +1337,7 @@ Key hashing stays in the existing realization-safe mutation path.
 Managed `persistent!` borrows the containing region. Rust stack containers protect the returned graph instead.
 This fallback permits those results to outlive the temporary container.
 
-`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache.
+`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache. `Protocol::lookup_implementation(tag: &str, method: &str)` resolves a method: the exact type's extension if there is one, else `Object` for a non-nil value, else a ClojureScript-style `default` extension for any value. `Protocol::implements_type(tag: &str)` checks type support using the same fallbacks.
 `Protocol::protect_implementation(tag: &str, method: &str)` borrows the cache without formatting a key.
 `MultiFn::set_method(key: String, value: Value)` and `remove_method(key: &str) -> bool` maintain method ownership.
 Use these methods when modifying managed implementation tables.

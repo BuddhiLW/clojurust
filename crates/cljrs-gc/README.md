@@ -70,7 +70,11 @@ src/
                     release() unroots the frame's allocations so far),
                     retain_in_alloc_frame(&impl Trace) (roots a value's
                     immediate references in the current frame without
-                    marking them; a no-op stub under no-gc)
+                    marking them; a no-op stub under no-gc),
+                    alloc_root_mark() / release_alloc_roots_keeping(mark,
+                    &[*const T]) -> u64 (frames for compiled code, which
+                    cannot hold a guard: unroot everything since the mark
+                    except the listed boxes; bit i set = keep[i] stayed rooted)
   nogc_stubs      — (no-gc mode) stub GcHeap, GcConfig, cancellation stubs
   static_arena.rs — (no-gc mode) global program-lifetime bump allocator;
                     in debug builds, tracks chunk ranges for is_static_addr()
@@ -80,7 +84,7 @@ src/
                     stack; trace_active_regions() (GC-root scan of live regions);
                     poison/retire protocol (Phase 10.5 heap-promotion fallback):
                     poison_active_regions(), close_region(), retired-region
-                    root tracing
+                    root tracing; address_in_active_region(addr) -> bool
   cancellation.rs — (GC mode) STW coordination, MutatorGuard, safepoints
   config.rs       — (GC mode) GcConfig, GcCancellation (zero-sized proxy),
                     IsolateCancellation thread-local (per-isolate STW state), GcParked
@@ -208,8 +212,10 @@ runtime fault, which the interpreter resolves at its next safepoint.
 
 Program-lifetime pointer safe to share across isolate threads.  Backed by the
 global `StaticArena` (in `no-gc` builds) or `Box::leak` (in GC builds).
-Unlike `GcPtr`, it wraps `*const T` directly (no `GcBox` header) and is
-`Send + Sync`.
+Unlike `GcPtr`, it wraps `*const T` directly (no `GcBox` header).  Like
+`&'static T`, it is `Send + Sync` only when `T: Sync`: all copies share one
+pointee, so a type with unsynchronised interior mutability (e.g. `Cell`)
+must not cross threads.
 
 ```rust
 pub struct StaticGcPtr<T: 'static>(NonNull<T>);
@@ -219,6 +225,8 @@ impl<T: 'static> StaticGcPtr<T> {
     pub fn ptr_eq(a: &Self, b: &Self) -> bool
 }
 impl<T: 'static> Clone for StaticGcPtr<T> { /* O(1) NonNull copy */ }
+unsafe impl<T: Sync + 'static> Send for StaticGcPtr<T> {}
+unsafe impl<T: Sync + 'static> Sync for StaticGcPtr<T> {}
 
 /// Allocate `value` as program-lifetime memory.
 /// no-gc: StaticArena bump-alloc; GC: Box::leak.

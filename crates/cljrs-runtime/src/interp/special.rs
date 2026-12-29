@@ -7,7 +7,7 @@ use crate::builtins::form::{
     expand_pairs, expand_reader_conds, expand_reader_conds_cow, form_to_value, resolve_auto_forms,
     select_reader_cond,
 };
-use crate::env::env::{Env, RequireRefer, RequireSpec};
+use crate::env::env::{Env, RequireRefer, RequireSpec, UseFilter};
 use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
@@ -16,6 +16,7 @@ use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_value::error::ExceptionInfo;
+use cljrs_value::value::DatatypeKind;
 use cljrs_value::{
     CljxFn, CljxFnArity, Keyword, MapValue, Protocol, ProtocolMethod, ReferClojureFilter, TypeHint,
     Value, ValueError,
@@ -729,7 +730,11 @@ fn eval_virtualized_chain(
         // Evaluate the non-collection arguments.
         let mut args = vec![transient.clone()];
         for arg_form in expr_forms.iter().skip(2) {
-            args.push(eval(arg_form, env)?);
+            let arg = {
+                let _args_root = crate::env::gc_roots::root_values(&args);
+                eval(arg_form, env)?
+            };
+            args.push(arg);
         }
 
         // Apply the transient operation.
@@ -815,18 +820,14 @@ pub(crate) fn eval_fn_tail(form: &Form, env: &mut Env, param_frame: usize) -> Ev
         return eval(form, env);
     }
     // Mirror what `eval` does for any list form before dispatching it.
-    cljrs_value::realization::catch(|| {
+    cljrs_value::realization::catch_value(|| {
         if !crate::env::gas::charge(1) {
             return Err(EvalError::GasExhausted);
         }
         crate::env::policy::check_special(head)?;
         eval_loop_impl(&parts[1..], env, Some(param_frame))
     })
-    .unwrap_or_else(|message| {
-        Err(crate::env::error::value_error_to_eval_error(
-            ValueError::Other(message),
-        ))
-    })
+    .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
 /// Replace with `nil` every binding in `env.frames[frame]` named by a simple
@@ -968,11 +969,9 @@ fn eval_loop_impl(args: &[Form], env: &mut Env, retire_frame: Option<usize>) -> 
 }
 
 fn eval_recur(args: &[Form], env: &mut Env) -> EvalResult {
-    let vals: Vec<Value> = args
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
-    Err(EvalError::Recur(vals))
+    Err(EvalError::Recur(crate::interp::eval::eval_rooted(
+        args, env,
+    )?))
 }
 
 /// Eval body forms, propagating Recur without catching it.
@@ -1252,11 +1251,13 @@ fn eval_try(args: &[Form], env: &mut Env) -> EvalResult {
     // the pending result or exception (matching JVM/Clojure semantics).
     // An uncatchable resource error is never superseded, so a throwing
     // `finally` cannot make it catchable (the compiled `rt_try` agrees).
-    if !fin_body.is_empty()
-        && let Err(error) = eval_body(fin_body, env)
-        && !matches!(&result, Err(pending) if is_resource_error(pending))
-    {
-        return Err(error);
+    if !fin_body.is_empty() {
+        let _result_root = crate::env::gc_roots::root_eval_result(&result);
+        if let Err(error) = eval_body(fin_body, env)
+            && !matches!(&result, Err(pending) if is_resource_error(pending))
+        {
+            return Err(error);
+        }
     }
 
     result
@@ -1786,6 +1787,129 @@ pub fn parse_require_spec_form(form: &Form) -> Result<RequireSpec, String> {
     }
 }
 
+// ── use ───────────────────────────────────────────────────────────────────────
+
+/// Parse one argument of `(:use …)` / `use` into the specs it names: a symbol,
+/// a lib vector `[my.ns :only [a] :exclude [b] :rename {c d} :as m]`, or a
+/// prefix list `(my ns [other :only [e]])`. The `:reload`, `:reload-all` and
+/// `:verbose` flags name nothing.
+///
+/// Public so the AOT compiler and the `use` builtin parse specs as `ns` does.
+pub fn parse_use_spec_form(form: &Form) -> Result<Vec<RequireSpec>, String> {
+    let form = form.unmeta();
+    match &form.kind {
+        FormKind::Keyword(k) if matches!(k.as_str(), "reload" | "reload-all" | "verbose") => {
+            Ok(Vec::new())
+        }
+        FormKind::Symbol(s) => Ok(vec![parse_use_lib(None, s, &[])?]),
+        FormKind::List(items) => parse_use_prefix_list(&expand_reader_conds(items)),
+        FormKind::Vector(items) => {
+            let items = expand_reader_conds(items);
+            match items.get(1).map(|f| &f.kind) {
+                // A vector whose second element is not an option is a prefix list.
+                Some(FormKind::Symbol(_) | FormKind::Vector(_) | FormKind::List(_)) => {
+                    parse_use_prefix_list(&items)
+                }
+                _ => Ok(vec![parse_use_libspec(None, &items)?]),
+            }
+        }
+        _ => Err("use spec must be a symbol, vector or prefix list".into()),
+    }
+}
+
+fn parse_use_prefix_list(items: &[Form]) -> Result<Vec<RequireSpec>, String> {
+    let Some(FormKind::Symbol(prefix)) = items.first().map(|f| &f.kind) else {
+        return Err("use prefix list must start with a symbol".into());
+    };
+    let mut specs = Vec::new();
+    for item in &items[1..] {
+        match &item.unmeta().kind {
+            FormKind::Symbol(s) => specs.push(parse_use_lib(Some(prefix), s, &[])?),
+            FormKind::Vector(lib) => {
+                specs.push(parse_use_libspec(Some(prefix), &expand_reader_conds(lib))?)
+            }
+            _ => {
+                return Err(format!(
+                    "use prefix list {prefix}: expected a symbol or vector"
+                ));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+fn parse_use_libspec(prefix: Option<&str>, items: &[Form]) -> Result<RequireSpec, String> {
+    match items.first().map(|f| &f.kind) {
+        Some(FormKind::Symbol(s)) => parse_use_lib(prefix, s, &items[1..]),
+        _ => Err("use spec: first element must be a symbol".into()),
+    }
+}
+
+fn parse_use_lib(prefix: Option<&str>, lib: &str, options: &[Form]) -> Result<RequireSpec, String> {
+    let sym = cljrs_value::Symbol::parse(lib);
+    let ns: Arc<str> = match prefix {
+        Some(prefix) => Arc::from(format!("{prefix}.{}", sym.name)),
+        None => sym.name.clone(),
+    };
+    let mut alias = None;
+    let mut filter = UseFilter::default();
+    for pair in options.chunks(2) {
+        let [option, value] = pair else {
+            return Err(format!("use {ns}: an option is missing its value"));
+        };
+        let FormKind::Keyword(option) = &option.kind else {
+            return Err(format!("use {ns}: expected an option keyword"));
+        };
+        match option.as_str() {
+            "as" => match &value.kind {
+                FormKind::Symbol(s) => alias = Some(Arc::from(s.as_str())),
+                _ => return Err("use :as expects a symbol".into()),
+            },
+            "only" => filter.only = Some(use_names(value, "only")?),
+            "exclude" => filter.exclude = use_names(value, "exclude")?,
+            "rename" => {
+                let FormKind::Map(entries) = &value.kind else {
+                    return Err("use :rename expects a map".into());
+                };
+                if entries.len() % 2 != 0 {
+                    return Err("use :rename expects an even-sized map".into());
+                }
+                for entry in entries.chunks(2) {
+                    let (FormKind::Symbol(from), FormKind::Symbol(to)) =
+                        (&entry[0].kind, &entry[1].kind)
+                    else {
+                        return Err("use :rename expects symbol keys and values".into());
+                    };
+                    filter
+                        .rename
+                        .push((Arc::from(from.as_str()), Arc::from(to.as_str())));
+                }
+            }
+            other => return Err(format!("use does not support :{other}")),
+        }
+    }
+    Ok(RequireSpec {
+        ns,
+        version: sym.version.clone(),
+        alias,
+        refer: RequireRefer::Use(filter),
+    })
+}
+
+/// A vector or list of symbols (`:only` / `:exclude`).
+fn use_names(form: &Form, option: &str) -> Result<Vec<Arc<str>>, String> {
+    let (FormKind::Vector(items) | FormKind::List(items)) = &form.kind else {
+        return Err(format!("use :{option} expects a sequence of symbols"));
+    };
+    expand_reader_conds(items)
+        .iter()
+        .map(|f| match &f.kind {
+            FormKind::Symbol(s) => Ok(Arc::from(s.as_str())),
+            _ => Err(format!("use :{option} expects symbols")),
+        })
+        .collect()
+}
+
 // ── ns ────────────────────────────────────────────────────────────────────────
 
 /// Extract the ns name and optional metadata from the `ns` macro's name form.
@@ -1950,13 +2074,20 @@ fn eval_ns(args: &[Form], env: &mut Env) -> EvalResult {
                         load_ns(env.globals.clone(), &spec, &name)?;
                     }
                 }
+                Some(FormKind::Keyword(k)) if k == "use" => {
+                    for spec_form in &expand_reader_conds(&items[1..]) {
+                        for spec in parse_use_spec_form(spec_form).map_err(EvalError::Runtime)? {
+                            load_ns(env.globals.clone(), &spec, &name)?;
+                        }
+                    }
+                }
                 Some(FormKind::Keyword(k)) if k == "import" => {
                     for spec in &expand_reader_conds(&items[1..]) {
                         import_types(env, &name, spec)?;
                     }
                 }
                 // `:refer-clojure` was handled in the pass above; other clauses
-                // (`:use`) — skip for now.
+                // (`:gen-class`) have nothing to do here.
                 _ => {}
             }
         }
@@ -2182,6 +2313,7 @@ fn eval_alias(args: &[Form], env: &mut Env) -> EvalResult {
         ));
     }
     let alias_val = eval(&args[0], env)?;
+    let _alias_val_root = crate::env::gc_roots::root_value(&alias_val);
     let ns_val = eval(&args[1], env)?;
 
     let alias_name = extract_ns_name(&alias_val)?;
@@ -2521,7 +2653,7 @@ fn parse_field_specs(form: &Form, ctx: &str) -> EvalResult<Vec<(Arc<str>, bool)>
 /// that sugar lives in the `deftype` bootstrap macro (`->T`, `(def T 'T)`), which
 /// is what makes deftype a particular case of a Clojure macro over this form.
 fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
-    // (deftype* TypeName [field ...] Proto (method [this] body) ...)
+    // (deftype* TypeName [field ...] :record? Proto (method [this] body) ...)
     if args.len() < 2 {
         return Err(EvalError::Runtime(
             "deftype* requires a name and field vector".into(),
@@ -2543,10 +2675,24 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
         .map(|(n, _)| n.clone())
         .collect();
 
+    // `defrecord` marks its type with `:record` after the fields, so that `new`
+    // builds the same kind of instance as `->T`.
+    let is_record = matches!(
+        args.get(2).map(|f| &f.unmeta().kind),
+        Some(FormKind::Keyword(k)) if k == "record"
+    );
+    let (kind, impls) = if is_record {
+        (DatatypeKind::Record, &args[3..])
+    } else {
+        (DatatypeKind::Type, &args[2..])
+    };
+    env.globals
+        .register_type_fields(type_tag.clone(), kind, specs.into());
+
     // Register protocol/interface method impls, with the fields in scope in
     // each body — same machinery as defrecord/reify. Mutable fields read
     // through the live cell and are writable with `set!`.
-    register_impls_for_tag(&type_tag, &args[2..], &field_names, &mutable_names, env)?;
+    register_impls_for_tag(&type_tag, impls, &field_names, &mutable_names, env)?;
     // Return the minted tag so a caller can feed it straight to
     // `make-type-instance`: one dataflow source for the tag.
     Ok(Value::string(type_tag.to_string()))

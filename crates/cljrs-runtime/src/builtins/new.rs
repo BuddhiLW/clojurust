@@ -1,49 +1,16 @@
+use std::sync::Arc;
+
+use crate::env::callback::capture_eval_context;
 use cljrs_gc::GcPtr;
 use cljrs_value::error::ExceptionInfo;
-use cljrs_value::{Value, ValueError, ValueResult};
-
-use crate::env::env::Env;
-use crate::env::error::{EvalResult, value_error_to_eval_error};
-
-/// `(new T args...)`, intercepted so it can read the environment.
-///
-/// A deftype/defrecord evaluates to its qualified type symbol (`my.ns.T`), and
-/// its macro defs the `T.` constructor beside `->T`. `new` resolves the type
-/// to that constructor var (in the type's own namespace, else as written in
-/// `*ns*`) and calls it. Anything else (`Exception`) falls back to the
-/// built-in host-class table of [`builtin_new`].
-pub fn eval_new(args: Vec<Value>, env: &mut Env) -> EvalResult {
-    if let Some(Value::Symbol(s)) = args.first() {
-        let sym = s.get();
-        let full = sym.full_name();
-        let ctor_var = match full.rfind('.') {
-            Some(i) if sym.namespace.is_none() && i > 0 && i + 1 < full.len() => env
-                .globals
-                .lookup_var_in_ns(&full[..i], &format!("{}.", &full[i + 1..])),
-            _ => None,
-        }
-        .or_else(|| {
-            let ns = crate::interp::apply::resolve_current_ns(env);
-            env.globals.lookup_var_in_ns(&ns, &format!("{full}."))
-        });
-        if let Some(var) = ctor_var
-            && let Some(ctor) = crate::env::dynamics::deref_var(&var)
-        {
-            return crate::env::apply::apply_value(&ctor, args[1..].to_vec(), env);
-        }
-    }
-    builtin_new(&args).map_err(value_error_to_eval_error)
-}
+use cljrs_value::{Atom, Keyword, MapValue, TypeInstance, Value, ValueError, ValueResult};
 
 // Work-alike for 'new' for a limited set of "classes"
 pub fn builtin_new(args: &[Value]) -> ValueResult<Value> {
     if let Value::Symbol(symbol) = &args[0] {
         match symbol.get().full_name().as_str() {
             "Exception" | "java.lang.Exception" => builtin_exception_dot(&args[1..]),
-            _ => Err(ValueError::Other(format!(
-                "unknown type {}",
-                symbol.get().full_name()
-            ))),
+            name => construct_type(name, &args[1..]),
         }
     } else {
         Err(ValueError::WrongType {
@@ -51,6 +18,41 @@ pub fn builtin_new(args: &[Value]) -> ValueResult<Value> {
             got: args[0].type_name().to_string(),
         })
     }
+}
+
+/// Construct a `defrecord` or `deftype` instance from its type tag.
+fn construct_type(tag: &str, args: &[Value]) -> ValueResult<Value> {
+    let (kind, fields) = capture_eval_context()
+        .and_then(|(globals, _)| globals.type_fields(tag))
+        .ok_or_else(|| ValueError::Other(format!("unknown type {tag}")))?;
+    if args.len() != fields.len() {
+        return Err(ValueError::ArityError {
+            name: format!("{tag}."),
+            expected: fields.len().to_string(),
+            got: args.len(),
+        });
+    }
+    let mut immutable = MapValue::empty();
+    let mut mutable = MapValue::empty();
+    for ((name, is_mutable), arg) in fields.iter().zip(args) {
+        let key = Value::keyword(Keyword::simple(name.as_ref()));
+        let map = if *is_mutable {
+            &mut mutable
+        } else {
+            &mut immutable
+        };
+        *map = map.assoc(key, arg.clone());
+    }
+    let mutable = fields
+        .iter()
+        .any(|(_, m)| *m)
+        .then(|| GcPtr::new_isolated(Atom::new(Value::Map(mutable))));
+    Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
+        type_tag: Arc::from(tag),
+        fields: immutable,
+        mutable,
+        kind,
+    })))
 }
 
 pub fn builtin_exception_dot(args: &[Value]) -> ValueResult<Value> {

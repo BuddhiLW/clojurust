@@ -30,6 +30,8 @@ src/
              resolve under the engines' lookup rules, calling conventions
              (hidden region param, arity) match; PassChecker runs it at every
              optimize_with_externals pass boundary in debug builds
+  liveness.rs — backward operand liveness for async lowering and owned IR calls,
+                with phi inputs attributed to their predecessor edges
   osr.rs  — OSR-entry transform (Phase 10.4): build_osr_function rewrites a
              function so its entry jumps straight to a hot loop header, with
              live-in values (loop φs + pre-loop defs) arriving as parameters
@@ -73,7 +75,7 @@ src/
                   evaluator and async evaluator, and by the AOT driver
     known.rs    — symbol → KnownFn resolution, the `clojure.core` qualifier
                   check (core_name) and CoreShadows (what the lowering
-                  namespace binds instead of core)
+                  namespace binds instead of core, and its aliases)
     optimize.rs — region-allocation promotion; dominator/post-dominator CFG analysis
     regionalize.rs — stage-4 cross-function region promotion: clones callees
                      whose `Returns` allocs are NoEscape at a call site, wraps
@@ -136,7 +138,22 @@ impl IrFunction {
     pub fn takes_region_param(&self) -> bool;
     /// Compiled-signature param count: params.len() + the hidden region param.
     pub fn abi_param_count(&self) -> usize;
+    /// Widest signature the runtime would call by argument count if this
+    /// function were compiled: max(params.len(), max_closure_arity()).
+    pub fn max_dispatch_arity(&self) -> usize;
+    /// Widest captures + params + rest of any closure created here or in a
+    /// subfunction.
+    pub fn max_closure_arity(&self) -> usize;
 }
+
+impl ClosureTemplate {
+    /// Widest captures + params + rest over the closure's arities.
+    pub fn max_native_arity(&self, ncaptures: usize) -> Option<usize>;
+}
+
+/// The most physical arguments native code can be called with by argument
+/// count.  Wider functions stay on the IR tier; AOT rejects them.
+pub const MAX_NATIVE_ARITY: usize = 64;
 
 pub struct Block {
     pub id: BlockId,
@@ -315,6 +332,11 @@ escaping too; otherwise it could be region-promoted and freed while the
 interior pointer is still live (use-after-free).  `Get` is exempt: its
 bridge clones the value out, so its result does not alias the source.
 
+### `apply` retains its argument seq
+
+Every argument of `KnownFn::Apply` escapes: the callee receives the argument seq
+itself as its rest parameter, and can keep any part of it.
+
 ### Region allocation
 
 `RegionAllocKind`: `Vector`, `Map`, `Set`, `List`, `Cons`
@@ -345,6 +367,11 @@ impl CoreShadows {
     pub fn new(names: impl IntoIterator<Item = Arc<str>>) -> Self;
     pub fn contains(&self, name: &str) -> bool;
     pub fn union(&self, extra: impl IntoIterator<Item = Arc<str>>) -> Self;
+    /// Attach the lowering namespace's alias table.  `alias/name` symbols are
+    /// lowered to the namespace the alias stands for, because compiled code
+    /// runs under its caller's namespace and cannot resolve them later.
+    pub fn with_aliases(self, aliases: impl IntoIterator<Item = (Arc<str>, Arc<str>)>) -> Self;
+    pub fn resolve_alias(&self, alias: &str) -> Option<&Arc<str>>;
 }
 
 /// Lower with a namespace's shadows supplied.  The other entry points lower
@@ -436,10 +463,13 @@ much larger set of call shapes.
    (`box_coll_val` in `cljrs-compiler`'s rt_abi), the scope is refused when
    any non-scalar value produced inside it is used after it closes, when it
    would interleave with another region, or when an exit path would skip
-   its `RegionEnd` (#501).
+   its `RegionEnd` (#501).  The whole-body region given to a scalar-returning
+   function is limited to bodies with bounded work (no loops, no calls, no
+   known functions that run user code): helpers and callees allocate into
+   any open region, so around a `-main` it would retain everything.
 4. **Cross-function region promotion** (`lower::regionalize`) — for `Call`
-   sites whose result is `NoEscape` and whose callee has `Returns`-tagged
-   allocations, clones a region-parameterised variant of the callee
+   sites whose result is `NoEscape` and whose callee captures nothing and has
+   `Returns`-tagged allocations, clones a region-parameterised variant of the callee
    (`<orig>__rgN`) where those allocations become `RegionAlloc` and the entry
    block carries a `RegionParam` binding.  The call site is rewritten to
    `CallWithRegion(dst, target_name, args, region)` — carrying the handle of
@@ -493,8 +523,8 @@ escape-analysis results without re-implementing the use-chain walk.
 ### OSR-entry construction (`osr` module, Phase 10.4)
 
 ```rust
-/// Cap on OSR parameters (the JIT dispatch shim supports 8 native args).
-pub const MAX_OSR_PARAMS: usize = 8;
+/// Cap on OSR parameters (one per live-in value): `MAX_NATIVE_ARITY`.
+pub const MAX_OSR_PARAMS: usize = MAX_NATIVE_ARITY;
 
 pub struct OsrFunction {
     /// Entry block jumps to the loop header; loop state arrives as params.

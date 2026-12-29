@@ -63,6 +63,25 @@ jobs:
       - name: cljrs self-hosted tests (AOT compile and run)
         run: cargo run --locked -p cljrs compile -o cljrs-tests --test ./tests/cljrs && CLJRS_GC_STATS=- ./cljrs-tests
 
+  # The nightly release ships a Windows binary; build it here so a break is
+  # caught before a release is tagged.
+  windows:
+    name: Windows build
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build cljrs
+        run: cargo build -p cljrs
+
+      - name: Smoke-test cljrs
+        run: target\debug\cljrs.exe --version
+
   wasm:
     name: WASM build
     runs-on: ubuntu-24.04

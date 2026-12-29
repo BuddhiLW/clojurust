@@ -91,6 +91,23 @@
          result (rf result)]
      (or (seq (if (reduced? result) (unreduced result) result)) ()))))
 
+(defn chunk-next
+  "Returns the seq after the first chunk of the chunked seq s, or nil."
+  [s] (seq (chunk-rest s)))
+
+(defn chunk-buffer
+  "Returns an empty buffer to build a chunk of about n items with
+  chunk-append."
+  [n] (transient []))
+
+(defn chunk-append
+  "Adds x to the chunk buffer b."
+  [b x] (conj! b x))
+
+(defn chunk
+  "Returns the chunk built in the buffer b, for chunk-cons."
+  [b] (persistent! b))
+
 (defn map
   "Returns a lazy sequence consisting of the result of applying f to the
   set of first items of each coll, followed by applying f to the set of
@@ -106,7 +123,9 @@
   ([f coll]
    (lazy-seq
      (when-let [s (seq coll)]
-       (cons (f (first s)) (map f (rest s))))))
+       (if (chunked-seq? s)
+         (chunk-map* f s (map f (chunk-rest s)))
+         (cons (f (first s)) (map f (rest s)))))))
   ([f c1 c2]
    (lazy-seq
      (let [s1 (seq c1) s2 (seq c2)]
@@ -146,10 +165,12 @@
    ;; infinite coll, so `(take 3 (filter even? (range)))` hangs the process.
    (lazy-seq
      (when-let [s (seq coll)]
-       (let [f (first s) r (rest s)]
-         (if (pred f)
-           (cons f (filter pred r))
-           (filter pred r)))))))
+       (if (chunked-seq? s)
+         (chunk-filter* pred s (filter pred (chunk-rest s)))
+         (let [f (first s) r (rest s)]
+           (if (pred f)
+             (cons f (filter pred r))
+             (filter pred r))))))))
 
 (defn remove
   "Returns a lazy sequence of the items in coll for which (pred item)
@@ -170,13 +191,14 @@
         (let [v (f input)]
           (if (nil? v) result (rf result v)))))))
   ([f coll]
-   (loop [s (seq coll) acc []]
-     (if s
-       (let [v (f (first s))]
-         (if (nil? v)
-           (recur (next s) acc)
-           (recur (next s) (conj acc v))))
-       (or (seq acc) '())))))
+   (lazy-seq
+     (when-let [s (seq coll)]
+       (if (chunked-seq? s)
+         (chunk-keep* f s (keep f (chunk-rest s)))
+         (let [v (f (first s)) r (rest s)]
+           (if (nil? v)
+             (keep f r)
+             (cons v (keep f r)))))))))
 
 (defn cat
   "A transducer which concatenates the contents of each input, which must
@@ -198,7 +220,9 @@
      (letfn [(cat [xs colls]
                (lazy-seq
                  (if-let [s (seq xs)]
-                   (cons (first s) (cat (rest s) colls))
+                   (if (chunked-seq? s)
+                     (chunk-cons (chunk-first s) (cat (chunk-rest s) colls))
+                     (cons (first s) (cat (rest s) colls)))
                    (when-let [cs (seq colls)]
                      (cat (f (first cs)) (rest cs))))))]
        (cat nil s))))
@@ -263,7 +287,7 @@
          (lazy-seq
            (when-let [s (seq coll)]
              (cons (first s) (take (dec n) (rest s)))))
-         :else [])))
+         :else '())))
 
 (defn reductions
   "Returns a lazy seq of the intermediate values of the reduction (as
@@ -482,20 +506,26 @@
             (throw (ex-info "cond requires even number of clauses" {})))
           (cons 'cond (next (next clauses))))))
 
-(defmacro condp
-  "Takes a binary predicate, an expression, and a set of test-expr/result-expr
-  clauses. For each clause, (pred test-expr expr) is evaluated; the first
-  clause for which this is logical true has its result-expr evaluated and
-  returned. An odd trailing clause is a default expression evaluated if no
-  clause matches; otherwise throws."
-  [pred expr & clauses]
+(defn- condp-clauses [pred expr clauses]
   (if (seq clauses)
     (if (next clauses)
-      (list 'if (list pred (first clauses) expr)
-            (second clauses)
-            (cons 'condp (cons pred (cons expr (next (next clauses))))))
+      (if (= :>> (second clauses))
+        (let [result (gensym)]
+          (list 'let (vector result (list pred (first clauses) expr))
+                (list 'if result (list (nth clauses 2) result)
+                      (condp-clauses pred expr (next (next (next clauses)))))))
+        (list 'if (list pred (first clauses) expr)
+              (second clauses) (condp-clauses pred expr (next (next clauses)))))
       (first clauses))
-    (throw (ex-info "condp: no matching clause" {}))))
+    (list 'throw (list 'ex-info "condp: no matching clause" {}))))
+
+(defmacro condp
+  "Tests clauses using pred and expr, both evaluated once. A :>> clause
+  passes the predicate result to its result function. Throws if unmatched
+  and no default is supplied."
+  [pred expr & clauses]
+  (let [p (gensym) e (gensym)]
+    (list 'let (vector p pred e expr) (condp-clauses p e clauses))))
 
 (defmacro case
   "Takes an expression and a set of test-constant/result-expr clauses (test
@@ -566,9 +596,7 @@
        threaded))))
 
 (defmacro as->
-  "Binds name to expr, evaluates the first form in the lexical context of
-  that binding, then binds name to that result, repeating for each
-  successive form, returning the result of the last form."
+  "Binds name to expr, then to each successive form's result."
   [expr name & forms]
   (list 'let (vec (concat [name expr]
                           (interleave (repeat name) (butlast forms))))
@@ -817,13 +845,16 @@
   "Returns a lazy seq of nums from start (inclusive, default 0) to end
   (exclusive) by step (default 1). Without end, returns an effectively
   infinite sequence."
-  ([] (range 0 9223372036854775807 1))
+  ([] (iterate inc 0))
   ([end] (range 0 end 1))
   ([start end] (range start end 1))
   ([start end step]
-   (lazy-seq
-     (when (if (pos? step) (< start end) (> start end))
-       (cons start (range (+ start step) end step))))))
+   ;; Integer ranges are chunked natively; long-range* returns nil for other
+   ;; numbers.
+   (or (long-range* start end step)
+       (lazy-seq
+         (when (if (pos? step) (< start end) (> start end))
+           (cons start (range (+ start step) end step)))))))
 
 (defn cycle
   "Returns a lazy (infinite) sequence of repetitions of the items in
@@ -1033,22 +1064,20 @@
 
 (defn max
   "Returns the greatest of the nums."
-  [& args] (reduce (fn [a b]
-  (cond
-    (NaN? a) a
-    (NaN? b) b
-    (>= a b) a
-    :else b))
-  args))
+  ([x] x)
+  ;; The two-argument case allocates no rest seq.  `(<= x x)` is false only for
+  ;; NaN, which wins from either side.  Lowering inlines this same expression
+  ;; (`emit_extremum` in cljrs-ir), so the two must change together.
+  ([x y] (if (>= x y) x (if (<= x x) y x)))
+  ([x y & more] (reduce max (max x y) more)))
 (defn min
   "Returns the least of the nums."
-  [& args] (reduce (fn [a b]
-  (cond
-    (NaN? a) a
-    (NaN? b) b
-    (<= a b) a
-    :else b))
-  args))
+  ([x] x)
+  ;; The two-argument case allocates no rest seq.  `(<= x x)` is false only for
+  ;; NaN, which wins from either side.  Lowering inlines this same expression
+  ;; (`emit_extremum` in cljrs-ir), so the two must change together.
+  ([x y] (if (<= x y) x (if (<= x x) y x)))
+  ([x y & more] (reduce min (min x y) more)))
 
 (defmacro assert
   "Evaluates test. If it does not return logical true, throws an
@@ -1099,13 +1128,23 @@
               result
               (rf result v))))))))
   ([f coll]
-   (loop [s (seq coll) i 0 acc []]
-     (if s
-       (let [v (f i (first s))]
-         (if (nil? v)
-           (recur (next s) (inc i) acc)
-           (recur (next s) (inc i) (conj acc v))))
-       (seq acc)))))
+   (letfn [(step [i coll]
+             (lazy-seq
+               (when-let [s (seq coll)]
+                 (if (chunked-seq? s)
+                   (let [c (chunk-first s)
+                         n (count c)]
+                     (chunk-cons
+                      (loop [j 0 b (chunk-buffer n)]
+                        (if (< j n)
+                          (let [v (f (+ i j) (nth c j))]
+                            (recur (inc j) (if (nil? v) b (chunk-append b v))))
+                          (chunk b)))
+                      (step (+ i n) (chunk-rest s))))
+                   (let [v (f i (first s))
+                         more (step (inc i) (rest s))]
+                     (if (nil? v) more (cons v more)))))))]
+     (step 0 coll))))
 
 (defn reduce-kv
   "Reduces an associative collection. f is called with the accumulator, a
@@ -1158,12 +1197,12 @@
   "Returns a map with the keys mapped by f, values unchanged. f must
   return a distinct key for each key of m, or entries are lost."
   [m f]
-  (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn update-vals
   "Returns a map with the values mapped by f, keys unchanged."
   [m f]
-  (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
 
 (defn juxt
   "Takes a set of functions and returns a fn that is the juxtaposition of
@@ -1500,12 +1539,13 @@
   "Split a flat extend spec list into ([head impls] ...). Each head is a symbol
   and impls are the method forms that follow it, in source order."
   [specs]
-  (loop [s (seq specs) head nil acc [] out []]
+  (loop [s (seq specs) head nil have-head false acc [] out []]
     (cond
-      (nil? s)            (if head (conj out [head acc]) out)
-      (symbol? (first s)) (recur (next s) (first s) []
-                                 (if head (conj out [head acc]) out))
-      :else               (recur (next s) head (conj acc (first s)) out))))
+      (nil? s) (if have-head (conj out [head acc]) out)
+      (or (symbol? (first s)) (nil? (first s)))
+      (recur (next s) (first s) true []
+             (if have-head (conj out [head acc]) out))
+      :else (recur (next s) head have-head (conj acc (first s)) out))))
 
 (defn extend-impl-arities
   "The `fn` arity forms one impl contributes.
@@ -2019,8 +2059,6 @@
          ~(if (seq mut)
             `(make-type-instance-mut (str ~tsym) ~immm ~mutm)
             `(make-type-instance (str ~tsym) ~immm)))
-       ;; `(T. args)` constructor sugar, as on the JVM: an alias of `->T`.
-       (def ~(symbol (str tsym ".")) ~ctor)
        ~tsym)))
 
 ;; defrecord: like deftype but fields are always immutable and it also gets the
@@ -2035,11 +2073,9 @@
         plain (mapv bare fields)
         fmap  (zipmap (map kw fields) (map bare fields))]
     `(do
-       (def ~tsym (symbol (deftype* ~tsym ~plain ~@impls)))
+       (def ~tsym (symbol (deftype* ~tsym ~plain :record ~@impls)))
        (defn ~pos [~@plain] (make-record-instance (str ~tsym) ~fmap))
        (defn ~mapc [m#] (make-record-instance (str ~tsym) m#))
-       ;; `(T. args)` constructor sugar, as on the JVM: an alias of `->T`.
-       (def ~(symbol (str tsym ".")) ~pos)
        ~tsym)))
 
 ;; reify: an anonymous instance whose methods close over the surrounding
@@ -2085,3 +2121,30 @@
   Cancellation discards the result without interrupting the body."
   [& body]
   (list 'clojure.core/future-call (list 'fn [] (cons 'do body))))
+
+(defmacro lazy-cat
+  "Concatenates collections, evaluating each collection lazily."
+  [& colls]
+  (cons 'concat (map (fn [coll] (list 'lazy-seq coll)) colls)))
+
+(defmacro while
+  "Evaluates body repeatedly while test is truthy, then returns nil."
+  [test & body]
+  (list 'loop [] (list 'when test (cons 'do (concat body (list (list 'recur)))))))
+
+(defn reset-vals!
+  "Atomically sets a to new-value and returns [old new]."
+  [a new-value]
+  (loop [old @a]
+    (if (compare-and-set! a old new-value)
+      [old new-value]
+      (recur @a))))
+
+(defn swap-vals!
+  "Atomically applies f to a and returns [old new]; f may be retried."
+  [a f & args]
+  (loop [old @a]
+    (let [new-value (apply f old args)]
+      (if (compare-and-set! a old new-value)
+        [old new-value]
+        (recur @a)))))

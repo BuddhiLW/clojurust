@@ -17,8 +17,8 @@ use crate::resource::ResourceHandle;
 use crate::shared::{ByteBlob, SharedAtom};
 use crate::symbol::Symbol;
 use crate::types::{
-    Agent, Atom, BoundFn, CljxCons, CljxFn, CljxFuture, CljxPromise, Delay, LazySeq, MultiFn,
-    Namespace, NativeFn, Protocol, ProtocolFn, Var, Volatile,
+    Agent, Atom, BoundFn, ChunkedCons, CljxCons, CljxFn, CljxFuture, CljxPromise, Delay, LazySeq,
+    MultiFn, Namespace, NativeFn, Protocol, ProtocolFn, Var, Volatile,
 };
 use cljrs_gc::{GcPtr, MarkVisitor, Trace};
 use num_bigint::BigInt;
@@ -155,6 +155,8 @@ pub enum Value {
     LazySeq(GcPtr<LazySeq>),
     /// A realized cons cell whose tail may itself be lazy.
     Cons(GcPtr<CljxCons>),
+    /// A view into a realized array chunk, followed by the rest of the seq.
+    ChunkedCons(GcPtr<ChunkedCons>),
 
     // ── Protocols & Multimethods ──────────────────────────────────────────────
     Protocol(GcPtr<Protocol>),
@@ -419,6 +421,7 @@ impl Eq for Value {}
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        crate::realization::check_work();
         crate::realization::check_stack();
         // Strip metadata — it is ignored for equality in Clojure.
         if let Value::WithMeta(inner, _) = self {
@@ -497,7 +500,8 @@ impl PartialEq for Value {
                 seq_equal(self, other)
             }
             // Cons cells: compare element by element.
-            (Value::Cons(_), _) | (_, Value::Cons(_)) => seq_equal(self, other),
+            (Value::Cons(_) | Value::ChunkedCons(_), _)
+            | (_, Value::Cons(_) | Value::ChunkedCons(_)) => seq_equal(self, other),
             // Pointer equality for functions.
             (Value::Fn(a), Value::Fn(b)) => std::ptr::eq(a.get() as *const _, b.get() as *const _),
             (Value::Macro(a), Value::Macro(b)) => {
@@ -600,6 +604,7 @@ fn maps_equal(a: &MapValue, b: &MapValue) -> bool {
     }
     let mut equal = true;
     a.for_each(|k, v| {
+        crate::realization::check_work();
         if equal {
             match b.get(k) {
                 Some(bv) if &bv == v => {}
@@ -632,25 +637,48 @@ fn value_to_seq_vec(v: &Value) -> Vec<Value> {
     // Iteratively unwrap lazy seqs.
     let mut v = v.clone();
     while let Value::LazySeq(ls) = &v {
+        crate::realization::check_work();
         v = crate::realization::for_trait(ls.get());
     }
     match &v {
-        Value::List(l) => l.get().iter().cloned().collect(),
-        Value::Vector(v) => v.get().iter().cloned().collect(),
+        Value::List(l) => l
+            .get()
+            .iter()
+            .map(|v| {
+                crate::realization::check_work();
+                v.clone()
+            })
+            .collect(),
+        Value::Vector(v) => v
+            .get()
+            .iter()
+            .map(|v| {
+                crate::realization::check_work();
+                v.clone()
+            })
+            .collect(),
         Value::LazySeq(_) => unreachable!("unwrapped above"),
-        Value::Cons(c) => {
-            let mut result = vec![c.get().head.clone()];
-            let mut tail = c.get().tail.clone();
+        Value::Cons(_) | Value::ChunkedCons(_) => {
+            let mut result = Vec::new();
+            let mut tail = v.clone();
             loop {
+                crate::realization::check_work();
                 match tail {
                     Value::Nil => break,
                     Value::List(l) => {
-                        result.extend(l.get().iter().cloned());
+                        result.extend(l.get().iter().map(|v| {
+                            crate::realization::check_work();
+                            v.clone()
+                        }));
                         break;
                     }
-                    Value::Cons(next_c) => {
-                        result.push(next_c.get().head.clone());
-                        tail = next_c.get().tail.clone();
+                    Value::Cons(c) => {
+                        result.push(c.get().head.clone());
+                        tail = c.get().tail.clone();
+                    }
+                    Value::ChunkedCons(c) => {
+                        result.extend_from_slice(c.get().chunk());
+                        tail = c.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         tail = crate::realization::for_trait(ls.get());
@@ -664,10 +692,29 @@ fn value_to_seq_vec(v: &Value) -> Vec<Value> {
     }
 }
 
+fn hash_locked_array<T>(array: &std::sync::Mutex<Vec<T>>, hash: impl Fn(&T) -> u32) -> u32 {
+    let array = array.lock().unwrap();
+    let mut result = 0;
+    let mut complete = true;
+    for value in array.iter() {
+        if !crate::realization::try_check_work() {
+            complete = false;
+            break;
+        }
+        result = hash_combine_ordered(result, hash(value));
+    }
+    drop(array);
+    if !complete {
+        crate::realization::resume_exhausted();
+    }
+    result
+}
+
 // ── Hashing ───────────────────────────────────────────────────────────────────
 
 impl ClojureHash for Value {
     fn clojure_hash(&self) -> u32 {
+        crate::realization::check_work();
         // The root cannot repeat through immutable edges. Bypass the memo for
         // it so a scalar or a collection of scalars needs no table allocation.
         HashContext::default().hash_uncached(self)
@@ -686,6 +733,7 @@ struct HashContext {
 
 impl HashContext {
     fn hash(&mut self, value: &Value) -> u32 {
+        crate::realization::check_work();
         let address = match value {
             Value::List(p) => std::ptr::from_ref(p.get()).cast(),
             Value::Vector(p) => std::ptr::from_ref(p.get()).cast(),
@@ -713,7 +761,8 @@ impl HashContext {
             | Value::TransientSet(_)
             | Value::TransientVector(_)
             | Value::LazySeq(_)
-            | Value::Cons(_) => {
+            | Value::Cons(_)
+            | Value::ChunkedCons(_) => {
                 // Discard saved addresses before any user code can run.
                 // Snapshots and realized values hash in their own contexts.
                 self.unstable_reads += 1;
@@ -815,85 +864,32 @@ impl HashContext {
             Value::TransientVector(v) => v.get().clojure_hash(),
 
             // Arrays
-            Value::BooleanArray(a) => {
-                let mut h: u32 = 0;
-                for b in a.get().lock().unwrap().iter() {
-                    h = hash_combine_ordered(h, if *b { 1231 } else { 1237 })
+            Value::BooleanArray(a) => hash_locked_array(a.get(), |v| if *v { 1231 } else { 1237 }),
+            Value::ByteArray(a) => hash_locked_array(a.get(), |v| *v as u32),
+            Value::ShortArray(a) => hash_locked_array(a.get(), |v| *v as u32),
+            Value::IntArray(a) => hash_locked_array(a.get(), |v| *v as u32),
+            Value::CharArray(a) => hash_locked_array(a.get(), |v| *v as u32),
+            Value::LongArray(a) => hash_locked_array(a.get(), |v| hash_i64(*v)),
+            Value::FloatArray(a) => hash_locked_array(a.get(), |v| {
+                if v.fract() == 0.0
+                    && v.is_finite()
+                    && let Some(n) = ToPrimitive::to_i64(v)
+                {
+                    hash_i64(n)
+                } else {
+                    hash_i64(v.to_bits() as i64)
                 }
-                h
-            }
-            Value::ByteArray(a) => {
-                let mut h: u32 = 0;
-                for b in a.get().lock().unwrap().iter() {
-                    h = hash_combine_ordered(h, *b as u32)
+            }),
+            Value::DoubleArray(a) => hash_locked_array(a.get(), |v| {
+                if v.fract() == 0.0
+                    && v.is_finite()
+                    && let Some(n) = ToPrimitive::to_i64(v)
+                {
+                    hash_i64(n)
+                } else {
+                    hash_i64(v.to_bits() as i64)
                 }
-                h
-            }
-            Value::ShortArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    h = hash_combine_ordered(h, *item as u32)
-                }
-                h
-            }
-            Value::IntArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    h = hash_combine_ordered(h, *item as u32)
-                }
-                h
-            }
-            Value::CharArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    h = hash_combine_ordered(h, *item as u32)
-                }
-                h
-            }
-            Value::LongArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    let v = *item;
-                    h = hash_combine_ordered(h, hash_i64(v));
-                }
-                h
-            }
-            Value::FloatArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    let f = *item;
-                    h = hash_combine_ordered(
-                        h,
-                        if f.fract() == 0.0
-                            && f.is_finite()
-                            && let Some(n) = ToPrimitive::to_i64(item)
-                        {
-                            hash_i64(n)
-                        } else {
-                            hash_i64(f.to_bits() as i64)
-                        },
-                    )
-                }
-                h
-            }
-            Value::DoubleArray(a) => {
-                let mut h: u32 = 0;
-                for item in a.get().lock().unwrap().iter() {
-                    let f = *item;
-                    h = hash_combine_ordered(
-                        h,
-                        if f.fract() == 0.0
-                            && f.is_finite()
-                            && let Some(n) = ToPrimitive::to_i64(item)
-                        {
-                            hash_i64(n)
-                        } else {
-                            hash_i64(f.to_bits() as i64)
-                        },
-                    )
-                }
-                h
-            }
+            }),
             Value::ObjectArray(a) => {
                 let values = a.get().0.lock().unwrap().clone();
                 crate::collections::hash_values(values)
@@ -903,6 +899,7 @@ impl HashContext {
             Value::ByteBlob(b) => {
                 let mut h: u32 = 0;
                 for byte in b.iter() {
+                    crate::realization::check_work();
                     h = hash_combine_ordered(h, hash_i64(*byte as i64));
                 }
                 h
@@ -934,7 +931,7 @@ impl HashContext {
             Value::Protocol(p) => p.get() as *const _ as u32,
             Value::ProtocolFn(pf) => pf.get() as *const _ as u32,
             Value::MultiFn(mf) => mf.get() as *const _ as u32,
-            Value::Cons(_) => {
+            Value::Cons(_) | Value::ChunkedCons(_) => {
                 // Hash like an ordered sequence.
                 let mut h: u32 = 1;
                 for v in value_to_seq_vec(value) {
@@ -1185,24 +1182,34 @@ pub fn pr_str(v: &Value, f: &mut fmt::Formatter<'_>, readably: bool) -> fmt::Res
             write!(f, ")")
         }
         Value::LazySeq(ls) => pr_str(&crate::realization::for_trait(ls.get()), f, readably),
-        Value::Cons(c) => {
+        Value::Cons(_) | Value::ChunkedCons(_) => {
             write!(f, "(")?;
-            pr_str(&c.get().head, f, readably)?;
-            let mut tail = c.get().tail.clone();
+            let mut tail = v.clone();
+            let mut sep = "";
             loop {
                 match tail {
                     Value::Nil => break,
                     Value::List(l) => {
                         for item in l.get().iter() {
-                            write!(f, " ")?;
+                            write!(f, "{sep}")?;
                             pr_str(item, f, readably)?;
+                            sep = " ";
                         }
                         break;
                     }
-                    Value::Cons(next_c) => {
-                        write!(f, " ")?;
-                        pr_str(&next_c.get().head, f, readably)?;
-                        tail = next_c.get().tail.clone();
+                    Value::Cons(c) => {
+                        write!(f, "{sep}")?;
+                        pr_str(&c.get().head, f, readably)?;
+                        sep = " ";
+                        tail = c.get().tail.clone();
+                    }
+                    Value::ChunkedCons(c) => {
+                        for item in c.get().chunk() {
+                            write!(f, "{sep}")?;
+                            pr_str(item, f, readably)?;
+                            sep = " ";
+                        }
+                        tail = c.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         tail = crate::realization::for_trait(ls.get());
@@ -1332,6 +1339,7 @@ impl Value {
             (Value::Namespace(a), Value::Namespace(b)) => peq!(a, b),
             (Value::LazySeq(a), Value::LazySeq(b)) => peq!(a, b),
             (Value::Cons(a), Value::Cons(b)) => peq!(a, b),
+            (Value::ChunkedCons(a), Value::ChunkedCons(b)) => peq!(a, b),
             (Value::Protocol(a), Value::Protocol(b)) => peq!(a, b),
             (Value::ProtocolFn(a), Value::ProtocolFn(b)) => peq!(a, b),
             (Value::MultiFn(a), Value::MultiFn(b)) => peq!(a, b),
@@ -1486,7 +1494,7 @@ impl Value {
             Value::ByteBlob(_) => "byte-blob",
             Value::Namespace(_) => "namespace",
             Value::LazySeq(_) => "lazyseq",
-            Value::Cons(_) => "cons",
+            Value::Cons(_) | Value::ChunkedCons(_) => "cons",
             Value::Protocol(_) => "protocol",
             Value::Volatile(_) => "volatile",
             Value::Delay(_) => "delay",
@@ -1547,7 +1555,11 @@ impl Value {
     pub fn is_sequential(&self) -> bool {
         matches!(
             self,
-            Value::List(_) | Value::Vector(_) | Value::LazySeq(_) | Value::Cons(_)
+            Value::List(_)
+                | Value::Vector(_)
+                | Value::LazySeq(_)
+                | Value::Cons(_)
+                | Value::ChunkedCons(_)
         )
     }
 
@@ -1571,7 +1583,8 @@ impl Value {
             | Value::Set(_)
             | Value::Queue(_)
             | Value::LazySeq(_)
-            | Value::Cons(_) => true,
+            | Value::Cons(_)
+            | Value::ChunkedCons(_) => true,
             Value::TypeInstance(ti) => ti.get().kind.is_record(),
             _ => false,
         }
@@ -1614,6 +1627,7 @@ impl cljrs_gc::Trace for Value {
             Value::Namespace(p) => visitor.visit(p),
             Value::LazySeq(p) => visitor.visit(p),
             Value::Cons(p) => visitor.visit(p),
+            Value::ChunkedCons(p) => visitor.visit(p),
             Value::Protocol(p) => visitor.visit(p),
             Value::ProtocolFn(p) => visitor.visit(p),
             Value::MultiFn(p) => visitor.visit(p),
@@ -2220,6 +2234,7 @@ impl PartialOrd for Value {
 
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
+        crate::realization::check_work();
         crate::realization::check_stack();
         // Strip metadata for comparison.
         let a = self.unwrap_meta();
@@ -2452,7 +2467,7 @@ fn type_discriminant(v: &Value) -> u8 {
         Value::Set(_) => 10,
         Value::Queue(_) => 11,
         Value::LazySeq(_) => 12,
-        Value::Cons(_) => 13,
+        Value::Cons(_) | Value::ChunkedCons(_) => 13,
         Value::NativeFunction(_) => 14,
         Value::BoundFn(_) => 14,
         Value::Fn(_) => 15,

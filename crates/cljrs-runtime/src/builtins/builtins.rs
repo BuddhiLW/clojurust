@@ -7,6 +7,7 @@ use crate::builtins::array_list::{
 use crate::builtins::bitops::{
     builtin_bit_and_not, builtin_bit_clear, builtin_bit_flip, builtin_bit_set, builtin_bit_test,
 };
+use crate::builtins::chunk;
 use crate::builtins::new::{builtin_exception_dot, builtin_new};
 use crate::builtins::process::{builtin_exit, builtin_read_line};
 use crate::builtins::regex::{
@@ -1218,6 +1219,13 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "tap>",
         "Sends val to any registered tap functions asynchronously; returns true.",
     ),
+    // Namespaces
+    (
+        "use",
+        "Loads each namespace and refers its public vars into the current one. \
+         Takes the specs of (ns ... (:use ...)): :only, :exclude, :rename, :as \
+         and prefix lists.",
+    ),
     // Interop
     (
         "new",
@@ -1374,6 +1382,22 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("rseq", Arity::Fixed(1), builtin_rseq),
         ("first", Arity::Fixed(1), builtin_first),
         ("rest", Arity::Fixed(1), builtin_rest),
+        (
+            "chunked-seq?",
+            Arity::Fixed(1),
+            chunk::builtin_chunked_seq_q,
+        ),
+        ("chunk-first", Arity::Fixed(1), chunk::builtin_chunk_first),
+        ("chunk-rest", Arity::Fixed(1), chunk::builtin_chunk_rest),
+        ("chunk-cons", Arity::Fixed(2), chunk::builtin_chunk_cons),
+        ("long-range*", Arity::Fixed(3), chunk::builtin_long_range),
+        ("chunk-map*", Arity::Fixed(3), chunk::builtin_chunk_map),
+        (
+            "chunk-filter*",
+            Arity::Fixed(3),
+            chunk::builtin_chunk_filter,
+        ),
+        ("chunk-keep*", Arity::Fixed(3), chunk::builtin_chunk_keep),
         ("next", Arity::Fixed(1), builtin_next),
         ("cons", Arity::Fixed(2), builtin_cons),
         ("nth", Arity::Variadic { min: 2 }, builtin_nth),
@@ -1846,6 +1870,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         // interop
         ("new", Arity::Variadic { min: 1 }, builtin_new),
+        ("use", Arity::Variadic { min: 1 }, builtin_use),
         (
             "Exception.",
             Arity::Variadic { min: 1 },
@@ -1964,6 +1989,37 @@ pub fn register_experimental(globals: &Arc<GlobalEnv>, ns: &str) {
 // Bootstrap Clojure source defining higher-order functions.
 pub const BOOTSTRAP_SOURCE: &str = include_str!("bootstrap.cljrs");
 pub const CLOJURE_TEST_SOURCE: &str = include_str!("clojure_test.cljrs");
+
+/// Intern the native helpers that the embedded `clojure.test` sources call.
+/// Must run before either source is evaluated.
+pub fn register_clojure_test_natives(globals: &Arc<GlobalEnv>) {
+    const NAME: &str = "-catch-matches?";
+    let helper = NativeFn::new(NAME, Arity::Fixed(2), builtin_catch_matches_q);
+    globals.intern(
+        "clojure.test",
+        Arc::from(NAME),
+        Value::NativeFunction(GcPtr::new(helper)),
+    );
+}
+
+/// `(clojure.test/-catch-matches? class value)` — would `(catch class e …)`
+/// handle `value`? `thrown?` asks this rather than relying on a typed `catch`,
+/// so that every execution tier applies the one rule.
+fn builtin_catch_matches_q(args: &[Value]) -> ValueResult<Value> {
+    let class = match args[0].unwrap_meta() {
+        Value::Symbol(s) => s.get().full_name(),
+        Value::Keyword(k) => k.get().name.to_string(),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "class name",
+                got: other.type_name().to_string(),
+            });
+        }
+    };
+    Ok(Value::Bool(crate::interp::special::catch_type_matches(
+        &class, &args[1],
+    )))
+}
 // Clojure source for the experimental namespace (see `EXPERIMENTAL_NS`).
 pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 
@@ -1975,6 +2031,9 @@ pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 /// on first access, which is fine since they are already fully in memory.
 struct ValueIter {
     current: Value,
+    /// Position in `current`'s chunk, so that a chunked seq is walked without
+    /// allocating a view per element.
+    index: usize,
     error: Option<ValueError>,
 }
 
@@ -1982,6 +2041,7 @@ impl ValueIter {
     fn new(v: Value) -> Self {
         ValueIter {
             current: v,
+            index: 0,
             error: None,
         }
     }
@@ -2019,6 +2079,10 @@ impl Iterator for ValueIter {
                         // `value_to_seq`, for the evaluator) turns back into
                         // the typed error.
                         Err(ValueError::Cancelled) => cljrs_value::parking::resume_cancelled(),
+                        #[cfg(panic = "unwind")]
+                        Err(ValueError::GasExhausted) => {
+                            cljrs_value::realization::resume_exhausted()
+                        }
                         Err(error) => {
                             self.error = Some(error);
                             self.current = Value::Nil;
@@ -2030,6 +2094,16 @@ impl Iterator for ValueIter {
                     let cell = c.get();
                     let head = cell.head.clone();
                     self.current = cell.tail.clone();
+                    return Some(head);
+                }
+                Value::ChunkedCons(c) => {
+                    let cell = c.get();
+                    let head = cell.chunk()[self.index].clone();
+                    self.index += 1;
+                    if self.index == cell.chunk().len() {
+                        self.index = 0;
+                        self.current = cell.rest().clone();
+                    }
                     return Some(head);
                 }
                 Value::List(l) => {
@@ -2193,6 +2267,7 @@ pub fn is_seqable(v: &Value) -> bool {
         v.unwrap_meta(),
         Value::Nil
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::List(_)
             | Value::Vector(_)
             | Value::Set(_)
@@ -2223,7 +2298,7 @@ fn builtin_seqable_q(args: &[Value]) -> ValueResult<Value> {
 
 // ── Helper: value to sequence vector (eager — use only when random access is needed) ──
 
-pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
+pub fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
     if !is_seqable(v) {
         return Err(ValueError::WrongType {
             expected: "seqable",
@@ -2550,6 +2625,9 @@ fn builtin_sub_quote(args: &[Value]) -> ValueResult<Value> {
         NumCat::Double if !args.is_empty() => builtin_sub(args),
         NumCat::Long if !args.is_empty() => {
             let mut sum = numeric_as_bigint(&args[0])?;
+            if args.len() == 1 {
+                sum = -sum;
+            }
             for v in args[1..].iter() {
                 sum -= numeric_as_bigint(v)?;
             }
@@ -2779,7 +2857,16 @@ pub fn builtin_mod(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("mod by zero".into()));
             }
-            Ok(Value::Long(((a % b) + b) % b))
+            // Floor the truncated remainder.  `r + b` cannot overflow because
+            // the two have opposite signs, and `wrapping_rem` answers 0 for
+            // `Long/MIN_VALUE` by -1.
+            let r = a.wrapping_rem(b);
+            let floored = if r != 0 && (r < 0) != (b < 0) {
+                r + b
+            } else {
+                r
+            };
+            Ok(Value::Long(floored))
         }
     }
 }
@@ -2835,7 +2922,7 @@ fn builtin_rem(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("rem by zero".into()));
             }
-            Ok(Value::Long(a % b))
+            Ok(Value::Long(a.wrapping_rem(b)))
         }
     }
 }
@@ -2887,7 +2974,8 @@ fn builtin_quot(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("quot by zero".into()));
             }
-            Ok(Value::Long(a / b))
+            // As in Clojure, `Long/MIN_VALUE` by -1 wraps rather than traps.
+            Ok(Value::Long(a.wrapping_div(b)))
         }
     }
 }
@@ -3168,6 +3256,10 @@ fn bigdec_to_ratio(bigdec: BigDecimal) -> ValueResult<Value> {
 // ── Comparison ────────────────────────────────────────────────────────────────
 
 fn builtin_eq(args: &[Value]) -> ValueResult<Value> {
+    crate::env::gas::with_native_work(|| builtin_eq_work(args))?
+}
+
+fn builtin_eq_work(args: &[Value]) -> ValueResult<Value> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
     }
@@ -3311,7 +3403,7 @@ pub fn builtin_identical(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_compare(args: &[Value]) -> ValueResult<Value> {
-    let ord = value_compare_result(&args[0], &args[1])?;
+    let ord = crate::env::gas::with_native_work(|| value_compare_result(&args[0], &args[1]))??;
     Ok(Value::Long(ord as i64))
 }
 
@@ -3473,7 +3565,7 @@ fn builtin_ifn_q(args: &[Value]) -> ValueResult<Value> {
 fn builtin_seq_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
         args[0].unwrap_meta(),
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_)
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
     )))
 }
 
@@ -3514,14 +3606,7 @@ fn builtin_case_eq(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(same_numeric_type && args[0] == args[1]))
 }
 fn builtin_map_q(args: &[Value]) -> ValueResult<Value> {
-    // A `defrecord` is a map: its generated class implements IPersistentMap.
-    // A `deftype` or `reify` instance is not, however map-shaped its field
-    // table happens to be internally.
-    Ok(Value::Bool(match args[0].unwrap_meta() {
-        Value::Map(_) => true,
-        Value::TypeInstance(ti) => ti.get().kind.is_record(),
-        _ => false,
-    }))
+    Ok(Value::Bool(crate::builtins::records::is_map(&args[0])))
 }
 fn builtin_vector_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
@@ -3571,7 +3656,8 @@ fn builtin_empty_q(args: &[Value]) -> ValueResult<Value> {
             let realized = s.get().try_realize()?;
             return builtin_empty_q(&[realized]);
         }
-        Value::Cons(c) => matches!(c.get().head, Value::Nil),
+        // A cons cell always has a head, even when that head is nil.
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
         Value::Queue(q) => q.get().count() == 0,
         _ => {
             return Err(ValueError::WrongType {
@@ -3801,10 +3887,12 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                 }
             }
             // Conj onto lazy seq / cons: prepend like a list.
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: v.clone(),
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: v.clone(),
+                    tail: result,
+                }))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(v.clone()))),
             _ => {
                 return Err(ValueError::WrongType {
@@ -4101,7 +4189,7 @@ fn builtin_get_in(args: &[Value]) -> ValueResult<Value> {
 fn builtin_count(args: &[Value]) -> ValueResult<Value> {
     let v = args[0].unwrap_meta();
     match v {
-        Value::LazySeq(_) | Value::Cons(_) => {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
             // Walk and count elements lazily (linear time, no Vec alloc).
             let mut iter = ValueIter::new(v.clone());
             let n = iter.by_ref().count();
@@ -4181,7 +4269,7 @@ fn builtin_rseq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     // Iteratively unwrap lazy seqs to avoid stack overflow.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4189,7 +4277,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
         val = realized;
     }
     match &val {
-        Value::Cons(_) => Ok(val), // cons is always non-empty
+        Value::Cons(_) | Value::ChunkedCons(_) => Ok(val), // cons is always non-empty
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => {
             if l.get().is_empty() {
@@ -4198,13 +4286,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
                 Ok(val)
             }
         }
-        Value::Vector(v) => {
-            if v.get().is_empty() {
-                Ok(Value::Nil)
-            } else {
-                Ok(cons_from_iter(v.get().iter().cloned()))
-            }
-        }
+        Value::Vector(v) => Ok(chunk::vector_seq(v)),
         Value::Map(m) => {
             if m.count() == 0 {
                 return Ok(Value::Nil);
@@ -4329,13 +4411,15 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_first(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_first(&[v])
-        }
+pub(crate) fn builtin_first(args: &[Value]) -> ValueResult<Value> {
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => Ok(c.get().head.clone()),
+        Value::ChunkedCons(c) => Ok(c.get().head().clone()),
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => Ok(l.get().first().cloned().unwrap_or(Value::Nil)),
         Value::Vector(v) => Ok(v.get().nth(0).cloned().unwrap_or(Value::Nil)),
@@ -4369,12 +4453,13 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_rest(&[v])
-        }
+pub(crate) fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => {
             // Return the tail directly; it may be another LazySeq, Cons, List, or Nil.
             match &c.get().tail {
@@ -4382,11 +4467,19 @@ fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
                 tail => Ok(tail.clone()),
             }
         }
+        Value::ChunkedCons(c) => match c.get().tail() {
+            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
+            tail => Ok(tail),
+        },
         Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
         Value::List(l) => {
             // rest() returns Arc<PersistentList>; clone the pointed-to list.
             Ok(Value::List(GcPtr::new((*l.get().rest()).clone())))
         }
+        Value::Vector(v) if v.get().is_empty() => {
+            Ok(Value::List(GcPtr::new(PersistentList::empty())))
+        }
+        Value::Vector(v) => builtin_rest(&[chunk::vector_seq(v)]),
         // Everything else that can be walked is walked the same way: drop one
         // element and hand back a list. The arms above earn their place by
         // being cheaper (List) or by preserving laziness (LazySeq, Cons); the
@@ -4412,10 +4505,12 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
     let head = args[0].clone();
     match &args[1] {
         // Lazy tails produce a CljxCons to preserve laziness.
-        Value::LazySeq(_) | Value::Cons(_) => Ok(Value::Cons(GcPtr::new(CljxCons {
-            head,
-            tail: args[1].clone(),
-        }))),
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+            Ok(Value::Cons(GcPtr::new(CljxCons {
+                head,
+                tail: args[1].clone(),
+            })))
+        }
         Value::Nil => {
             let new_list = PersistentList::cons(head, Arc::new(PersistentList::empty()));
             Ok(Value::List(GcPtr::new(new_list)))
@@ -4448,10 +4543,13 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
             let new_list = PersistentList::cons(head, Arc::new(tail));
             Ok(Value::List(GcPtr::new(new_list)))
         }
-        v => Err(ValueError::WrongType {
-            expected: "seq",
-            got: v.type_name().to_string(),
-        }),
+        Value::WithMeta(inner, _) => builtin_cons(&[head, inner.as_ref().clone()]),
+        // Arrays, queues and records.
+        other => {
+            let tail = PersistentList::from_iter(value_to_seq(other)?);
+            let new_list = PersistentList::cons(head, Arc::new(tail));
+            Ok(Value::List(GcPtr::new(new_list)))
+        }
     }
 }
 
@@ -4481,7 +4579,7 @@ pub fn nth(coll: &Value, index: &Value, default: Option<&Value>) -> ValueResult<
     }
     let idx = raw as usize;
     match coll {
-        Value::LazySeq(_) | Value::Cons(_) => {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
             let mut iter = ValueIter::new(coll.clone());
             let result = iter.nth(idx);
             if let Some(err) = iter.take_error() {
@@ -4688,6 +4786,13 @@ impl Thunk for ConcatThunk {
                 _ => {}
             }
 
+            // A chunked head contributes its whole chunk, so that `concat`
+            // preserves chunking.
+            if let Value::ChunkedCons(c) = &head {
+                colls[0] = c.get().rest().clone();
+                return Ok(c.get().with_rest(concat_lazy(colls)));
+            }
+
             let (first, rest) = concat_first_rest(&head)?;
             match first {
                 Some(f) => {
@@ -4720,6 +4825,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
 
     Ok(match val {
         Value::Nil => (None, Value::Nil),
+        Value::ChunkedCons(c) => (Some(c.get().head().clone()), c.get().tail()),
         Value::Cons(c) => {
             let c = c.get();
             (Some(c.head.clone()), c.tail.clone())
@@ -4793,7 +4899,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
                 }
             }
         }
-        _ => (None, Value::Nil),
+        _ => return concat_first_rest(&builtin_seq(std::slice::from_ref(val))?),
     })
 }
 
@@ -4815,6 +4921,7 @@ fn builtin_keys(args: &[Value]) -> ValueResult<Value> {
         | Value::Str(_)
         | Value::LazySeq(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::ObjectArray(_)
         | Value::BooleanArray(_)
         | Value::ShortArray(_)
@@ -4956,10 +5063,12 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
                 }
                 Value::Map(m.try_assoc(pair[0].clone(), pair[1].clone())?)
             }
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: item,
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: item,
+                    tail: result,
+                }))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(item))),
             other => {
                 return Err(ValueError::WrongType {
@@ -5782,6 +5891,7 @@ fn builtin_set_fn(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::Vector(_)
             | Value::Str(_)
             | Value::Nil
@@ -6112,6 +6222,7 @@ fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
     match v {
         Value::Nil => Ok(None),
         Value::LazySeq(ls) => seq_first_rest(&ls.get().try_realize()?),
+        Value::ChunkedCons(c) => Ok(Some((c.get().head().clone(), c.get().tail()))),
         Value::Cons(c) => {
             let cell = c.get();
             Ok(Some((cell.head.clone(), cell.tail.clone())))
@@ -6195,6 +6306,7 @@ fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
                     | Value::List(_)
                     | Value::Set(_)
                     | Value::Cons(_)
+                    | Value::ChunkedCons(_)
                     | Value::LazySeq(_)
                     | Value::Nil
             ) {
@@ -6268,7 +6380,12 @@ fn builtin_shuffle(args: &[Value]) -> ValueResult<Value> {
     let mut rng = rand::rng();
     match &args[0] {
         // Collections, but not maps.
-        Value::List(_) | Value::Vector(_) | Value::Set(_) | Value::LazySeq(_) | Value::Cons(_) => {
+        Value::List(_)
+        | Value::Vector(_)
+        | Value::Set(_)
+        | Value::LazySeq(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_) => {
             let mut items = value_to_seq(&args[0])?;
             items.shuffle(&mut rng);
             Ok(Value::Vector(GcPtr::new(PersistentVector::from_iter(
@@ -6294,6 +6411,7 @@ fn builtin_queue(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::ObjectArray(_)
             | Value::BooleanArray(_)
             | Value::ByteArray(_)
@@ -6672,7 +6790,7 @@ fn builtin_type(args: &[Value]) -> ValueResult<Value> {
 
 fn builtin_hash(args: &[Value]) -> ValueResult<Value> {
     use cljrs_value::ClojureHash;
-    Ok(Value::Long(args[0].clojure_hash() as i64))
+    crate::env::gas::with_native_work(|| Value::Long(args[0].clojure_hash() as i64))
 }
 
 fn builtin_name(args: &[Value]) -> ValueResult<Value> {
@@ -7575,6 +7693,8 @@ fn builtin_intern_sentinel(_args: &[Value]) -> ValueResult<Value> {
 fn builtin_not_empty(args: &[Value]) -> ValueResult<Value> {
     let is_empty = match &args[0] {
         Value::Nil => true,
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
+        Value::LazySeq(_) => builtin_seq(args)? == Value::Nil,
         Value::List(l) => l.get().is_empty(),
         Value::Vector(v) => v.get().is_empty(),
         Value::Map(m) => m.count() == 0,
@@ -7721,15 +7841,27 @@ fn builtin_ceil(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ceil()))
 }
 fn builtin_round(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Long(numeric_as_f64(&args[0])?.round() as i64))
+    let x = numeric_as_f64(&args[0])?;
+    let floor = x.floor();
+    Ok(Value::Long(if x - floor >= 0.5 {
+        (floor as i64).saturating_add(1)
+    } else {
+        floor as i64
+    }))
 }
 fn builtin_sqrt(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.sqrt()))
 }
 fn builtin_pow(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Double(
-        numeric_as_f64(&args[0])?.powf(numeric_as_f64(&args[1])?),
-    ))
+    let base = numeric_as_f64(&args[0])?;
+    let exp = numeric_as_f64(&args[1])?;
+    Ok(Value::Double(if exp == 0.0 {
+        1.0
+    } else if (base.abs() == 1.0 && exp.is_infinite()) || (base == 1.0 && exp.is_nan()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    }))
 }
 fn builtin_log(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ln()))
@@ -7870,17 +8002,19 @@ fn builtin_sort(args: &[Value]) -> ValueResult<Value> {
         let comp = args[0].clone();
         let mut items = value_to_seq(&args[1])?;
         merge_sort(&mut items, &|a, b| invoke_compare(&comp, a, b))?;
-        match &args[1] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     } else {
         // (sort coll)
         let mut items = value_to_seq(&args[0])?;
         merge_sort(&mut items, &|a, b| value_compare_result(a, b))?;
-        match &args[0] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     }
 }
@@ -7988,9 +8122,10 @@ fn builtin_sort_by(args: &[Value]) -> ValueResult<Value> {
         return Err(err);
     }
     let sorted: Vec<Value> = indices.into_iter().map(|i| items[i].clone()).collect();
-    match coll {
-        Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-        _ => Ok(cons_from_iter(sorted)),
+    if sorted.is_empty() {
+        Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+    } else {
+        Ok(cons_from_iter(sorted))
     }
 }
 
@@ -8148,8 +8283,7 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let tag = type_tag_of(&args[1]);
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(tag.as_ref())))
+    Ok(Value::Bool(proto.get().implements_type(&tag)))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8163,6 +8297,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let type_tag: Arc<str> = match &args[1] {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         Value::Keyword(k) => Arc::from(k.get().name.as_ref()),
@@ -8173,6 +8308,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    // Direct extensions only, as in Clojure: the Object fallback makes a value
+    // satisfy the protocol, but does not make its type an extender.
     let impls = proto.get().impls.lock().unwrap();
     Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
 }
@@ -8359,7 +8496,10 @@ pub(crate) fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
             // Lock-free CAS: succeed only if the live value still equals the
             // expected one, by content, at the moment of the atomic store.
             let cur = sa.deref_val();
-            if demote(&cur) != args[1] {
+            // `identical` covers NaN, which is never equal to itself and would
+            // otherwise make every deref/CAS retry loop spin forever.
+            let live = demote(&cur);
+            if live != args[1] && !live.identical(&args[1]) {
                 return Ok(Value::Bool(false));
             }
             let sv = promote(&args[2]).map_err(PromoteError::into_value_error)?;
@@ -8637,6 +8777,7 @@ fn builtin_protocol_fn(args: &[Value]) -> ValueResult<Value> {
 /// Returns nil.
 fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     let type_tag: Arc<str> = match args[0].unwrap_meta() {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         v => {
@@ -8693,6 +8834,26 @@ fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
         }
     }
     cljrs_value::bump_protocol_generation();
+    Ok(Value::Nil)
+}
+
+/// `(use '[some.ns :only [x]] …)` — `require` plus refer, into the current
+/// namespace.
+fn builtin_use(args: &[Value]) -> ValueResult<Value> {
+    let (globals, current_ns) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("use called outside eval context".into()))?;
+    let mut specs = Vec::new();
+    for arg in args {
+        let span = cljrs_types::span::Span::new(Arc::new("<use>".to_string()), 0, 0, 1, 1);
+        let form = crate::interp::macros::value_to_form(arg, span)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+        specs
+            .extend(crate::interp::special::parse_use_spec_form(&form).map_err(ValueError::Other)?);
+    }
+    for spec in &specs {
+        crate::env::loader::load_ns(globals.clone(), spec, &current_ns)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+    }
     Ok(Value::Nil)
 }
 
@@ -8830,7 +8991,10 @@ fn builtin_instance_q(args: &[Value]) -> ValueResult<Value> {
             )
         }
         "clojure.lang.ISeq" | "ISeq" => {
-            matches!(val, Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            matches!(
+                val,
+                Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
+            )
         }
         "java.lang.Number" | "Number" => matches!(
             val,
@@ -9402,6 +9566,41 @@ mod doc_tests {
     use super::*;
     use crate::ExecutionMode;
     use crate::env::env::GlobalEnv;
+
+    #[test]
+    fn java_round_and_pow_edge_cases() {
+        for (input, expected) in [
+            (f64::NAN, 0),
+            (f64::INFINITY, i64::MAX),
+            (f64::NEG_INFINITY, i64::MIN),
+            (0.49999999999999994, 0),
+            (4503599627370497.0, 4503599627370497),
+            (-4.5, -4),
+            (-1.5, -1),
+            (-0.5, 0),
+            (0.5, 1),
+            (1.5, 2),
+        ] {
+            assert_eq!(
+                builtin_round(&[Value::Double(input)]).unwrap(),
+                Value::Long(expected)
+            );
+        }
+        for base in [1.0, -1.0] {
+            for exp in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(
+                    matches!(builtin_pow(&[Value::Double(base), Value::Double(exp)]).unwrap(), Value::Double(x) if x.is_nan())
+                );
+            }
+        }
+        assert!(
+            matches!(builtin_pow(&[Value::Double(1.0), Value::Double(f64::NAN)]).unwrap(), Value::Double(x) if x.is_nan())
+        );
+        assert!(matches!(
+            builtin_pow(&[Value::Double(f64::NAN), Value::Double(0.0)]).unwrap(),
+            Value::Double(1.0)
+        ));
+    }
 
     // `register_all` never calls back into the evaluator, so the mode here
     // only picks which dispatch path an (unreachable) call would take.
