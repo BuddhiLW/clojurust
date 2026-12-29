@@ -14,6 +14,7 @@ mod jvm_statics;
 mod new;
 mod process;
 pub mod records;
+mod predicates;
 mod regex;
 pub mod special;
 mod taps;

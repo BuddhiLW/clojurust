@@ -82,6 +82,7 @@ src/
     new.rs              — (new Type ...) construction dispatch
     records.rs          — make-record-instance (the defrecord constructor), record?, and
                           `is_map(&Value)`, the map? rule every tier shares
+    predicates.rs       — type predicates over the native representation (bytes?)
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
