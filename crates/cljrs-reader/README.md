@@ -38,8 +38,8 @@ Every distinct lexical form the reader can produce:
 | `Float(f64)` | `3.14`, `1e10`, `1.5e-3` | |
 | `BigDecimal(String)` | `3.14M` | raw text without trailing `M` |
 | `Ratio(String)` | `3/4`, `-1/2` | full text including `/` |
-| `Char(char)` | `\a`, `\newline`, `\u0041` | named chars and `\uXXXX` resolved |
-| `Str(String)` | `"hello\n"` | escape sequences fully processed |
+| `Char(char)` | `\a`, `\Ɣ`, `\newline`, `\u0041`, `\o33` | any single code point; named chars, `\uXXXX` and `\oNNN` (max `\o377`) resolved |
+| `Str(String)` | `"hello\n"`, `"\033"`, `"\uD83D\uDE00"` | escape sequences fully processed: 1–3 digit octal escapes (max `\377`, bounds as in Clojure's `LispReader`); a UTF-16 surrogate pair becomes one scalar value and a lone surrogate is an error |
 | `Symbol(String)` | `foo`, `ns/name`, `/`, `..`, `x#` | trailing `#` (auto-gensym) is part of the symbol |
 | `Keyword(String)` | `:foo`, `:ns/name` | leading `:` stripped |
 | `AutoKeyword(String)` | `::foo`, `::ns/alias` | leading `::` stripped |
@@ -51,7 +51,7 @@ Every distinct lexical form the reader can produce:
 | `Unquote` | `~` | |
 | `UnquoteSplice` | `~@` | |
 | `Deref` | `@` | |
-| `Meta` | `^` | |
+| `Meta` | `^`, `#^` | `#^` is the legacy spelling |
 | `HashFn` | `#(` | |
 | `HashSet` | `#{` | |
 | `HashVar` | `#'` | |
@@ -130,6 +130,15 @@ namespace that produced it. Clones of a list form share one slot (allocated
 lazily), so a `(fn ...)` body copied into many closures expands once in total;
 a freshly parsed form starts empty.
 
+The same source-site slot also prepares immutable function bodies once.
+`function_bodies` stores only syntax (including pre/post desugaring), never
+captured values, namespace-dependent parameter resolution, or arity ids.
+The owning function site must not be part of the cached bodies, to avoid an
+Arc cycle. Clearing the macro entry does not clear the immutable bodies.
+`claim_function_body_charge` returns `true` exactly once per slot, so the
+first closure built from the shared bodies is charged for them in the GC and
+later instances are not.
+
 ```rust
 pub struct CachedExpansion { pub macro_id: u64, pub ns: Arc<str>, pub form: Arc<Form> }
 
@@ -137,6 +146,8 @@ impl ExpansionCache {
     pub fn get(&self, macro_id: u64, ns: &str) -> Option<Arc<Form>>
     pub fn store(&self, macro_id: u64, ns: Arc<str>, form: Form) -> Arc<Form>
     pub fn clear(&self)
+    pub fn function_bodies(&self, prepare: impl FnOnce() -> Vec<Arc<[Form]>>) -> Arc<[Arc<[Form]>]>
+    pub fn claim_function_body_charge(&self) -> bool
 }
 ```
 

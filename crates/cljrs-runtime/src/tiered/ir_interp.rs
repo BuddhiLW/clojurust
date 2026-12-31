@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use cljrs_gc::GcPtr;
+use cljrs_ir::liveness::{EdgeRetirement, Liveness};
 use cljrs_ir::{
     BlockId, ClosureTemplate, Const, Inst, IrFunction, KnownFn, RegionAllocKind, Terminator, VarId,
 };
@@ -44,6 +45,12 @@ struct Registers {
 }
 
 impl Registers {
+    fn retire(&mut self, dead: &[VarId]) {
+        for var in dead {
+            self.values[var.0 as usize] = None;
+        }
+    }
+
     fn new(capacity: u32) -> Self {
         Self {
             values: vec![None; capacity as usize].into_boxed_slice(),
@@ -347,7 +354,35 @@ pub fn interpret_ir_with_osr(
     env: &mut Env,
     osr_arity_id: Option<u64>,
 ) -> EvalResult {
-    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None)
+    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None, None)
+}
+
+pub(crate) struct CallRetirement<'a> {
+    pub liveness: &'a Liveness,
+    pub setup_frame: cljrs_gc::AllocRootGuard,
+    pub handoff: bool,
+}
+
+/// Execute cached IR with optional register retirement.
+pub(crate) fn interpret_cached_ir(
+    ir_func: &IrFunction,
+    args: Vec<Value>,
+    globals: &Arc<GlobalEnv>,
+    ns: &Arc<str>,
+    env: &mut Env,
+    osr_arity_id: Option<u64>,
+    retirement: Option<CallRetirement<'_>>,
+) -> EvalResult {
+    interpret_ir_inner(
+        ir_func,
+        args,
+        globals,
+        ns,
+        env,
+        osr_arity_id,
+        None,
+        retirement,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,8 +394,9 @@ fn interpret_ir_inner(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    retirement: Option<CallRetirement<'_>>,
 ) -> EvalResult {
-    cljrs_value::realization::catch(|| {
+    cljrs_value::realization::catch_value(|| {
         interpret_ir_body(
             ir_func,
             args,
@@ -369,13 +405,10 @@ fn interpret_ir_inner(
             env,
             osr_arity_id,
             inherited_region,
+            retirement,
         )
     })
-    .unwrap_or_else(|message| {
-        Err(value_error_to_eval_error(cljrs_value::ValueError::Other(
-            message,
-        )))
-    })
+    .unwrap_or_else(|message| Err(value_error_to_eval_error(message)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,7 +420,10 @@ fn interpret_ir_body(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    retirement: Option<CallRetirement<'_>>,
 ) -> EvalResult {
+    // This guard must outlive the rooted registers and the region stack.
+    let owned_frame;
     // GC safepoint at function entry.  Root the arguments first: a caller
     // such as a native `reduce` may hold the only reference to them.
     {
@@ -406,20 +442,29 @@ fn interpret_ir_body(
     };
 
     // Bind parameters to registers.
-    for (i, (_name, var_id)) in ir_func.params.iter().enumerate() {
-        if i < args.len() {
-            regs.set(*var_id, args[i].clone());
-        } else {
-            regs.set(*var_id, Value::Nil);
-        }
+    for (index, (_name, var_id)) in ir_func.params.iter().enumerate() {
+        regs.set(*var_id, args.get(index).cloned().unwrap_or(Value::Nil));
     }
 
-    // Mark where this call's heap allocations start in ALLOC_ROOTS.  Each loop
-    // back-edge releases them (see `RecurJump` below).  The frame is never
-    // dropped: on return the allocations made since the last back-edge,
-    // including the result, stay rooted in the caller's frame as they did
-    // before IR calls had a frame, since native callers rely on that.
-    let alloc_frame = std::mem::ManuallyDrop::new(cljrs_gc::push_alloc_frame());
+    let liveness = retirement.as_ref().map(|state| state.liveness);
+    owned_frame = retirement.and_then(|state| {
+        // Everything needed from setup now lives in the environment or registers.
+        state.setup_frame.release();
+        state.handoff.then_some(state.setup_frame)
+    });
+    if let Some(liveness) = liveness {
+        drop(args);
+        regs.retire(&liveness.unused_params);
+    }
+    let borrowed_frame;
+    let alloc_frame = if let Some(frame) = &owned_frame {
+        frame
+    } else {
+        // Borrowed callers can rely on allocations since the last back edge
+        // staying rooted in their frame after this call returns.
+        borrowed_frame = std::mem::ManuallyDrop::new(cljrs_gc::push_alloc_frame());
+        &borrowed_frame
+    };
 
     // Build a block index for O(1) lookup.
     // In the common case (dense sequential IDs), this is None and we use
@@ -437,6 +482,7 @@ fn interpret_ir_body(
     // Start at block 0.
     let mut current_block_idx: usize = 0;
     let mut prev_block_id = BlockId(u32::MAX); // sentinel
+    let mut incoming_edge: Option<&EdgeRetirement> = None;
 
     // Lazily allocated OSR back-edge state (only for OSR-eligible executions
     // that actually take a loop back-edge).
@@ -444,6 +490,7 @@ fn interpret_ir_body(
 
     loop {
         let block = &ir_func.blocks[current_block_idx];
+        let live = liveness.map(|liveness| &liveness.blocks[&block.id]);
 
         // Charge one weighted checkpoint per basic block.  Using the number
         // of IR operations keeps Tier 1 and generated native code on the same
@@ -453,18 +500,24 @@ fn interpret_ir_body(
             return Err(EvalError::GasExhausted);
         }
 
-        // Resolve phi nodes based on predecessor.
-        for phi in &block.phis {
-            if let Inst::Phi(dst, entries) = phi {
-                for (from_block, var_id) in entries {
-                    if *from_block == prev_block_id {
-                        regs.set(*dst, regs.get_cloned(*var_id));
-                        break;
-                    }
+        // Resolve phi nodes based on predecessor.  Phis are a parallel copy:
+        // read every incoming value before writing any destination, or a
+        // `(recur b a)` that swaps loop locals would see the first phi's new
+        // value in the second (issue #477).
+        if !block.phis.is_empty() {
+            let mut incoming: Vec<(VarId, Value)> = Vec::with_capacity(block.phis.len());
+            for phi in &block.phis {
+                if let Inst::Phi(dst, entries) = phi
+                    && let Some((_, var_id)) =
+                        entries.iter().find(|(from, _)| *from == prev_block_id)
+                {
+                    incoming.push((*dst, regs.get_cloned(*var_id)));
                 }
             }
+            for (dst, value) in incoming {
+                regs.set(dst, value);
+            }
         }
-
         // OSR transfer: once a hot loop header's compilation has been
         // requested, check for published native code each time we re-enter the
         // header (i.e. after its phis — the loop variables — are resolved).
@@ -491,8 +544,18 @@ fn interpret_ir_body(
             }
         }
 
+        // The OSR entry takes every header phi, including unused destinations.
+        // Retire them and their obsolete operands after the transfer attempt.
+        if let Some(edge) = incoming_edge {
+            regs.retire(&edge.after_phis);
+        }
+        if let Some(live) = live {
+            regs.retire(&live.dead_phis);
+        }
+
         // Execute instructions.
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
+            let dead = live.map_or(&[][..], |live| &live.after_inst[index]);
             execute_inst(
                 inst,
                 &mut regs,
@@ -501,57 +564,51 @@ fn interpret_ir_body(
                 globals,
                 ns,
                 env,
+                owned_frame.as_ref().map(|frame| (dead, frame)),
             )?;
+            regs.retire(dead);
         }
 
         // Execute terminator.
-        match &block.terminator {
+        let (target, recur) = match &block.terminator {
             Terminator::Return(var_id) => {
                 return Ok(regs.get_cloned(*var_id));
             }
-            Terminator::Jump(target) => {
-                prev_block_id = block.id;
-                current_block_idx = resolve(target);
-            }
+            Terminator::Jump(target) => (*target, false),
             Terminator::Branch {
                 cond,
                 then_block,
                 else_block,
             } => {
-                prev_block_id = block.id;
                 let cond_val = regs.get(*cond);
-                let truthy = is_truthy(cond_val);
-                let target = if truthy { then_block } else { else_block };
-                current_block_idx = resolve(target);
+                let target = if is_truthy(cond_val) {
+                    then_block
+                } else {
+                    else_block
+                };
+                (*target, false)
             }
-            Terminator::RecurJump { target, args: _ } => {
-                // Every value live across the back-edge is in the register
-                // file, which is rooted for the whole call, so the previous
-                // iterations' allocations need no alloc-frame roots: release
-                // them so the dead intermediates are collectable.
-                alloc_frame.release();
-
-                // GC safepoint at loop back-edge.
-                crate::env::gc_roots::gc_safepoint(env)?;
-
-                // Loop back-edge counter: a hot header triggers background OSR
-                // compilation; the transfer happens at the header entry above.
-                if let Some(arity_id) = osr_arity_id {
-                    record_back_edge(&mut osr, arity_id, *target, ir_func, globals);
-                }
-
-                // Jump to the target (loop header) block.
-                // Phi nodes at the target block entry will resolve the new
-                // loop variable values based on this block as predecessor.
-                prev_block_id = block.id;
-                current_block_idx = resolve(target);
-            }
+            Terminator::RecurJump { target, .. } => (*target, true),
             Terminator::Unreachable => {
                 return Err(EvalError::Runtime(
                     "IR interpreter: reached unreachable".to_string(),
                 ));
             }
+        };
+        incoming_edge = live.map(|live| &live.outgoing[&target]);
+        if let Some(edge) = incoming_edge {
+            regs.retire(&edge.before_phis);
         }
+        if recur {
+            // Values needed by the next iteration remain in the rooted file.
+            alloc_frame.release();
+            crate::env::gc_roots::gc_safepoint(env)?;
+            if let Some(arity_id) = osr_arity_id {
+                record_back_edge(&mut osr, arity_id, target, ir_func, globals);
+            }
+        }
+        prev_block_id = block.id;
+        current_block_idx = resolve(&target);
     }
 }
 
@@ -564,6 +621,7 @@ fn is_truthy(val: &Value) -> bool {
 
 // ── Instruction execution ───────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn execute_inst(
     inst: &Inst,
     regs: &mut Registers,
@@ -572,6 +630,7 @@ fn execute_inst(
     globals: &Arc<GlobalEnv>,
     ns: &Arc<str>,
     env: &mut Env,
+    handoff: Option<(&[VarId], &cljrs_gc::AllocRootGuard)>,
 ) -> EvalResult<()> {
     match inst {
         Inst::Const(dst, c) => {
@@ -649,7 +708,14 @@ fn execute_inst(
             // GC safepoint before call.
             crate::env::gc_roots::gc_safepoint(env)?;
             let arg_vals: Vec<Value> = args.iter().map(|v| regs.get_cloned(*v)).collect();
-            let result = dispatch_known_fn(known_fn, arg_vals, env)?;
+            let result = if let Some(handoff) = handoff
+                && matches!(known_fn, KnownFn::Reduce2 | KnownFn::Reduce3)
+            {
+                let callee = load_builtin(env, "reduce")?;
+                apply_owned_operands(callee, arg_vals, regs, handoff, env)?
+            } else {
+                dispatch_known_fn(known_fn, arg_vals, env)?
+            };
             regs.set(*dst, result);
         }
 
@@ -657,7 +723,17 @@ fn execute_inst(
             crate::env::gc_roots::gc_safepoint(env)?;
             let callee_val = regs.get_cloned(*callee);
             let arg_vals: Vec<Value> = args.iter().map(|v| regs.get_cloned(*v)).collect();
-            let result = dispatch_or_sentinel(callee_val, arg_vals, globals, ns, env)?;
+            // Some core natives are stubs for the tree walker's special
+            // dispatch. Keep their operands rooted across that bridge.
+            let result = if let Value::NativeFunction(nf) = &callee_val
+                && is_sentinel(&nf.get().name)
+            {
+                dispatch_sentinel_by_name(&nf.get().name, arg_vals, globals, ns, env)?
+            } else if let Some(handoff) = handoff {
+                apply_owned_operands(callee_val, arg_vals, regs, handoff, env)?
+            } else {
+                apply_value(&callee_val, arg_vals, env)?
+            };
             regs.set(*dst, result);
         }
 
@@ -782,6 +858,7 @@ fn execute_inst(
                 env,
                 None,
                 regions.lookup(*region),
+                None,
             )?;
             regions.record_allocation(*region, *dst);
             regs.set(*dst, result);
@@ -1040,9 +1117,31 @@ fn alloc_closure(
     let closure_ns = ns.clone();
     let closure_globals = globals.clone();
 
+    let shape = cljrs_value::CompiledShape {
+        max_fixed: param_counts
+            .iter()
+            .zip(&is_variadic)
+            .filter(|(_, variadic)| !**variadic)
+            .map(|(count, _)| *count)
+            .max(),
+        // The variadic arity's entry point, taking `(fixed…, rest)`.
+        variadic: is_variadic.iter().position(|v| *v).map(|idx| {
+            let captured_values = captured_values.clone();
+            let subfunc = subfuncs[idx].clone();
+            let globals = closure_globals.clone();
+            let ns = closure_ns.clone();
+            let packed: cljrs_value::NativeFnFunc = Arc::new(move |args: &[Value]| {
+                run_ir_closure(&subfunc, &captured_values, args, &globals, &ns)
+            });
+            (param_counts[idx], packed)
+        }),
+    };
+
     // Create a native function that dispatches to the IR interpreter.
     let nf = NativeFn {
         blocking_func: None,
+        consuming_func: None,
+        shape: Some(Arc::new(shape)),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: fn_name.as_deref().unwrap_or("<ir-closure>").into(),
@@ -1087,47 +1186,56 @@ fn alloc_closure(
                     ))
                 })?;
 
-                let subfunc = &subfuncs[idx];
-
-                // Build full args: captures + call_args (+ rest list for variadic).
-                let mut full_args = captured_values.to_vec();
-                if is_variadic[idx] {
+                let packed;
+                let args = if is_variadic[idx] {
                     let pc = param_counts[idx];
-                    // Fixed params.
-                    for a in call_args[..pc.min(nargs)].iter() {
-                        full_args.push(a.clone());
-                    }
-                    // Rest as a list.
-                    let rest: Vec<Value> = if nargs > pc {
-                        call_args[pc..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    full_args.push(Value::List(GcPtr::new(PersistentList::from_iter(rest))));
+                    let mut shaped = call_args[..pc].to_vec();
+                    shaped.push(crate::interp::apply::pack_rest(&call_args[pc..]));
+                    packed = shaped;
+                    &packed[..]
                 } else {
-                    full_args.extend_from_slice(call_args);
-                }
+                    call_args
+                };
 
-                // Call back into the interpreter via callback::invoke infrastructure.
-                // We need an Env, which we get from the callback context.
-                let result = crate::env::callback::with_eval_context(|env| {
-                    interpret_ir(subfunc, full_args, &closure_globals, &closure_ns, env)
-                });
-                match result {
-                    Ok(v) => Ok(v),
-                    Err(EvalError::Runtime(msg)) => Err(cljrs_value::ValueError::Other(msg)),
-                    Err(EvalError::Thrown(v)) => Err(cljrs_value::ValueError::Thrown(v)),
-                    Err(EvalError::Recur(vals)) => Err(cljrs_value::ValueError::Other(format!(
-                        "recur from non-tail position ({} values)",
-                        vals.len()
-                    ))),
-                    Err(other) => Err(cljrs_value::ValueError::Other(format!("{other}"))),
-                }
+                run_ir_closure(
+                    &subfuncs[idx],
+                    &captured_values,
+                    args,
+                    &closure_globals,
+                    &closure_ns,
+                )
             }
         }),
     };
 
     Ok(Value::NativeFunction(GcPtr::new(nf)))
+}
+
+/// Interpret an IR closure body with its captures followed by `args`.
+fn run_ir_closure(
+    subfunc: &IrFunction,
+    captures: &[Value],
+    args: &[Value],
+    globals: &Arc<GlobalEnv>,
+    ns: &Arc<str>,
+) -> cljrs_value::ValueResult<Value> {
+    let full_args: Vec<Value> = captures.iter().chain(args).cloned().collect();
+
+    // Call back into the interpreter via callback::invoke infrastructure.
+    // We need an Env, which we get from the callback context.
+    let result = crate::env::callback::with_eval_context(|env| {
+        interpret_ir(subfunc, full_args, globals, ns, env)
+    });
+    match result {
+        Ok(v) => Ok(v),
+        Err(EvalError::Runtime(msg)) => Err(cljrs_value::ValueError::Other(msg)),
+        Err(EvalError::Thrown(v)) => Err(cljrs_value::ValueError::Thrown(v)),
+        Err(EvalError::Recur(vals)) => Err(cljrs_value::ValueError::Other(format!(
+            "recur from non-tail position ({} values)",
+            vals.len()
+        ))),
+        Err(other) => Err(cljrs_value::ValueError::Other(format!("{other}"))),
+    }
 }
 
 /// Deep clone an IrFunction (it doesn't implement Clone due to Debug derive).
@@ -1148,30 +1256,24 @@ fn clone_ir_function(f: &IrFunction) -> IrFunction {
     }
 }
 
-// ── Sentinel-aware call dispatch ────────────────────────────────────────────
-
-/// Dispatch a generic callee value, intercepting sentinel `NativeFunction`s.
-///
-/// Several clojure.core entries (volatile!, vswap!, the whole ns-* family, …)
-/// are sentinel stubs that unconditionally error when called normally — the
-/// real work needs the environment, so it lives in
-/// [`crate::interp::apply::dispatch_intercepted`], which the tree-walker also
-/// calls.  Routing through that one table is what keeps the two dispatch paths
-/// from drifting: a name intercepted there is intercepted here.
-fn dispatch_or_sentinel(
+/// Hand off dead operands to a callee that roots its own argument buffer.
+fn apply_owned_operands(
     callee: Value,
     args: Vec<Value>,
-    globals: &Arc<GlobalEnv>,
-    ns: &Arc<str>,
+    regs: &mut Registers,
+    (dead, frame): (&[VarId], &cljrs_gc::AllocRootGuard),
     env: &mut Env,
 ) -> EvalResult {
-    if let Value::NativeFunction(nf) = &callee
-        && is_sentinel(nf.get().name.as_ref())
+    let _callee_root = crate::env::gc_roots::root_value(&callee);
     {
-        return dispatch_sentinel_by_name(nf.get().name.as_ref(), args, globals, ns, env);
+        let _args_root = crate::env::gc_roots::root_values(&args);
+        regs.retire(dead);
+        frame.release();
     }
     apply_value(&callee, args, env)
 }
+
+// ── Sentinel-aware call dispatch ────────────────────────────────────────────
 
 /// Dispatch a call to a sentinel operation by name, or fall through to a
 /// global lookup + `apply_value` for non-sentinel names.
@@ -1209,8 +1311,12 @@ fn dispatch_sentinel_by_name(
 
 /// A name the tree-walker intercepts is a name the IR interpreter must
 /// intercept too: both read one enumeration.
+///
+/// `apply` is the exception: `apply_value` runs it from evaluated arguments,
+/// and going there lets a call hand off its dead operands instead of pinning
+/// the head of a lazy argument seq.
 fn is_sentinel(name: &str) -> bool {
-    crate::interp::apply::is_form_intercepted(name)
+    name != "apply" && crate::interp::apply::is_form_intercepted(name)
 }
 
 // ── KnownFn dispatch ────────────────────────────────────────────────────────
@@ -1225,7 +1331,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         KnownFn::Add => builtin_arith(&args, "+"),
         KnownFn::Sub => builtin_arith(&args, "-"),
         KnownFn::Mul => builtin_arith(&args, "*"),
-        KnownFn::Div => builtin_arith(&args, "/"),
+        KnownFn::Div => builtin_call_native("/", &args),
         KnownFn::Rem => builtin_arith(&args, "rem"),
         KnownFn::Mod => builtin_call_native("mod", &args),
         KnownFn::UncheckedAdd => builtin_arith(&args, "unchecked-add"),
@@ -1233,7 +1339,10 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         KnownFn::UncheckedMul => builtin_arith(&args, "unchecked-multiply"),
 
         // ── Comparison ──────────────────────────────────────────────────
-        KnownFn::Eq => Ok(Value::Bool(args.len() == 2 && args[0] == args[1])),
+        KnownFn::Eq => {
+            crate::env::gas::with_native_work(|| Value::Bool(args.len() == 2 && args[0] == args[1]))
+                .map_err(value_error_to_eval_error)
+        }
         KnownFn::CaseEq => {
             if args.len() != 2 {
                 return Ok(Value::Bool(false));
@@ -1264,12 +1373,9 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             Ok(Value::Bool(result))
         }
         KnownFn::Lt | KnownFn::Gt | KnownFn::Lte | KnownFn::Gte => builtin_compare(known_fn, &args),
-        // `&args[0]` and `&args[1]` are two slots of one Vec, so they are never
-        // the same pointer: this used to answer false for every pair.
-        KnownFn::Identical if args.len() == 2 => {
-            Ok(crate::builtins::builtins::builtin_identical(&args).unwrap_or(Value::Bool(false)))
-        }
-        KnownFn::Identical => Ok(Value::Bool(false)),
+        // The IR hands this two clones, so comparing their addresses answered
+        // false for every pair; the builtin owns the identity rules.
+        KnownFn::Identical => builtin_call_native("identical?", &args),
 
         // ── Type predicates ─────────────────────────────────────────────
         //
@@ -1282,16 +1388,15 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         ))),
         KnownFn::IsSeq => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
-            Some(Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            Some(Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_))
         ))),
         KnownFn::IsVector => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
             Some(Value::Vector(_))
         ))),
-        KnownFn::IsMap => Ok(Value::Bool(matches!(
-            args.first().map(Value::unwrap_meta),
-            Some(Value::Map(_))
-        ))),
+        KnownFn::IsMap => Ok(Value::Bool(
+            args.first().is_some_and(crate::builtins::records::is_map),
+        )),
         KnownFn::IsNumber => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
             Some(
@@ -1358,8 +1463,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         }
         KnownFn::Nth => builtin_call_native("nth", &args),
         KnownFn::NthLenient => {
-            // Destructuring nth: out-of-bounds yields nil, never throws.  The
-            // 3-arg `nth` returns its default (nil here) for a short collection.
+            // A missing position uses the nil default. Realization can still fail.
             let mut args = args;
             args.push(Value::Nil);
             builtin_call_native("nth", &args)
@@ -1501,11 +1605,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             }
             let mut args = args;
             let f = args.remove(0);
-            let last = args.pop().unwrap();
-            let spread = crate::interp::destructure::value_to_seq_vec(&last)
-                .map_err(crate::env::error::value_error_to_eval_error)?;
-            args.extend(spread);
-            apply_value(&f, args, env)
+            crate::env::apply_seq::apply_to_seq(&f, args, env)
         }
 
         // ── Dynamic binding / exception handling ────────────────────────
@@ -1608,6 +1708,7 @@ fn eval_ir_try_catch_finally(args: Vec<Value>, env: &mut Env) -> EvalResult {
     };
 
     if !matches!(finally_fn, Value::Nil) {
+        let _result_root = crate::env::gc_roots::root_eval_result(&ret);
         let _ = apply_value(&finally_fn, vec![], env);
     }
 
@@ -1672,7 +1773,8 @@ fn known_fn_to_name(kf: &KnownFn) -> &'static str {
     }
 }
 
-/// Arithmetic dispatch for +, -, *, /, rem.
+/// Arithmetic dispatch for +, -, * and the wrapping variants, with other
+/// operations going to their builtin.
 fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
     if args.len() != 2 {
         return builtin_call_native(op, args);
@@ -1698,28 +1800,12 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "unchecked-add" => Ok(Value::Long(x.wrapping_add(*y))),
             "unchecked-subtract" => Ok(Value::Long(x.wrapping_sub(*y))),
             "unchecked-multiply" => Ok(Value::Long(x.wrapping_mul(*y))),
-            "/" => {
-                if *y == 0 {
-                    Err(EvalError::Runtime("Divide by zero".to_string()))
-                } else {
-                    Ok(Value::Long(x / y))
-                }
-            }
-            "rem" => {
-                if *y == 0 {
-                    Err(EvalError::Runtime("Divide by zero".to_string()))
-                } else {
-                    Ok(Value::Long(x % y))
-                }
-            }
             _ => builtin_call_native(op, args),
         },
         (Value::Double(x), Value::Double(y)) => match op {
             "+" | "unchecked-add" => Ok(Value::Double(x + y)),
             "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
             "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-            "/" => Ok(Value::Double(x / y)),
-            "rem" => Ok(Value::Double(x % y)),
             _ => builtin_call_native(op, args),
         },
         (Value::Long(x), Value::Double(y)) => {
@@ -1728,8 +1814,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-                "/" => Ok(Value::Double(x / y)),
-                "rem" => Ok(Value::Double(x % y)),
                 _ => builtin_call_native(op, args),
             }
         }
@@ -1739,8 +1823,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(*x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(*x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(*x * y)),
-                "/" => Ok(Value::Double(*x / y)),
-                "rem" => Ok(Value::Double(*x % y)),
                 _ => builtin_call_native(op, args),
             }
         }
@@ -1862,7 +1944,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
 
     // Arities lowered in this call, collected for the cross-defn registry
     // (param_count, is_variadic, ir).
-    let mut registered: Vec<(usize, bool, Arc<IrFunction>)> = Vec::new();
+    let mut registered: Vec<crate::tiered::defn_registry::ArityRegistration> = Vec::new();
 
     // Hold the tier state by `Arc` rather than borrowing it out of `env`,
     // which the lowering call below needs mutably.
@@ -1876,7 +1958,7 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
             // Keep already-cached arities in the registration so a partial
             // re-lower doesn't drop them from the cross-defn registry.
             if let Some(ir) = ir_cache.get(arity_id) {
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir));
+                registered.push((arity_id, arity.params.len(), arity.rest_param.is_some(), ir));
             }
             continue;
         }
@@ -1905,8 +1987,17 @@ pub(crate) fn eager_lower_fn(f: &CljxFn, env: &mut Env) {
                 ir_cache.store(arity_id, ir_func.clone());
                 // The lowering specialized against these defns — invalidate
                 // it (and re-lower lazily) if any of them is rebound.
-                crate::tiered::defn_registry::record_dependents(arity_id, used_externals);
-                registered.push((arity.params.len(), arity.rest_param.is_some(), ir_func));
+                crate::tiered::defn_registry::record_dependents(
+                    env.globals.id(),
+                    arity_id,
+                    used_externals,
+                );
+                registered.push((
+                    arity_id,
+                    arity.params.len(),
+                    arity.rest_param.is_some(),
+                    ir_func,
+                ));
                 lowered += 1;
             }
             Err(_) => {

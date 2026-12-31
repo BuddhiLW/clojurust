@@ -1,8 +1,10 @@
 #![allow(clippy::arc_with_non_send_sync)]
 pub mod clone;
 pub mod collections;
+pub mod compare;
 pub mod error;
 pub mod hash;
+pub mod instance_methods;
 pub mod intern;
 pub mod jit_hooks;
 pub mod keyword;
@@ -22,8 +24,10 @@ pub use collections::{
     PersistentArrayMap, PersistentHashMap, PersistentHashSet, PersistentList, PersistentQueue,
     PersistentVector, SortedMap, SortedSet,
 };
+pub use compare::try_compare;
 pub use error::{ExceptionInfo, ValueError, ValueResult};
 pub use hash::ClojureHash;
+pub use instance_methods::{InstanceMethod, InstanceMethods};
 pub use intern::{intern_keyword, intern_symbol};
 pub use jit_hooks::set_var_rebind_hook;
 pub use keyword::Keyword;
@@ -33,10 +37,11 @@ pub use shared::{ByteBlob, PromoteError, SharedAtom, SharedSlot, SharedValue, de
 pub use symbol::Symbol;
 pub use type_hint::TypeHint;
 pub use types::{
-    Agent, Arity, Atom, BoundFn, CljxCons, CljxFn, CljxFnArity, CljxFuture, CljxPromise, Delay,
-    DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq, MultiFn, Namespace, NativeFn,
-    NativeFnFunc, NativeFnPtr, Protocol, ProtocolFn, ProtocolMethod, ReferClojureFilter, Thunk,
-    Var, Volatile, bump_protocol_generation, protocol_generation,
+    Agent, Arity, Atom, BoundFn, ChunkedCons, CljxCons, CljxFn, CljxFnArity, CljxFuture,
+    CljxPromise, CompiledShape, Delay, DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq,
+    MultiFn, Namespace, NativeConsumingFn, NativeFn, NativeFnFunc, NativeFnPtr, Protocol,
+    ProtocolFn, ProtocolMethod, ReferClojureFilter, Thunk, Var, Volatile, bump_protocol_generation,
+    protocol_generation,
 };
 pub use value::{MapValue, ObjectArray, SetValue, TypeInstance, Value};
 

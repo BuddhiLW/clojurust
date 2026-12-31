@@ -20,7 +20,8 @@ plus all persistent (immutable, structurally shared) collection types.  The
 ```
 src/
   lib.rs                         — module declarations and re-exports
-  clone.rs                       — SerializedValue (Send+Sync wire form), CloneError, serialize/deserialize for cross-isolate copy boundary (Phase B2); SerializedValue::byte_size for boundary metering; SerializedValue::wire_size for the governor's message-queue charge; handles SharedAtom/ByteBlob/Var pass-through (B3 — Var shares its root cell, issue #171)
+  compare.rs                     — try_compare: the fallible language comparison policy shared by `compare`, `sort` and sorted-collection keys; crate-private SortKey wrapper + checked() error capture used by SortedMap/SortedSet
+  clone.rs                       — SerializedValue (Send+Sync wire form), CloneError, serialize/deserialize for cross-isolate copy boundary (Phase B2); SerializedValue::byte_size for boundary metering; SerializedValue::wire_size for the governor's message-queue charge; serialize_staged/StagedMessage for byte-budgeted, governor-charged staging (issue #518); handles SharedAtom/ByteBlob/Var pass-through (B3 — Var shares its root cell, issue #171)
   error.rs                       — ValueError enum (incl. `MemoryLimitExceeded(cljrs_gc::MemoryLimitExceeded)` and `Cancelled`, uncatchable like `GasExhausted`), ValueResult<T> alias
   hash.rs                        — ClojureHash trait, Murmur3 helpers, JVM-compatible hash_string
   intern.rs                      — (Phase B3) global keyword/symbol intern tables backed by StaticGcPtr; intern_keyword, intern_symbol
@@ -34,7 +35,8 @@ src/
   symbol.rs                      — Symbol { namespace, name }
   type_hint.rs                   — TypeHint enum (^long/^double/^longs/… primitive type tags) + from_tag/is_array/element
   native_object.rs               — NativeObject trait, NativeObjectBox wrapper, gc_native_object helper (Phase 9 interop)
-  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
+  instance_methods.rs            — InstanceMethods / InstanceMethod: the methods a `reify` instance carries; Value::instance_methods
+  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, ChunkedCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
   value.rs                       — Value enum (incl. SharedAtom, ByteBlob variants), MapValue, SetValue, TypeInstance, pr_str, PartialEq, ClojureHash, std::hash::Hash
   collections/
     mod.rs                       — re-exports all collection types
@@ -43,6 +45,8 @@ src/
     hash_set.rs                  — PersistentHashSet (same index+ordering-log technique as PersistentHashMap)
     list.rs                      — PersistentList (singly-linked cons list)
     queue.rs                     — PersistentQueue (front-list + rear-vector)
+    sorted_map.rs                — SortedMap (rpds red-black tree keyed by try_compare order)
+    sorted_set.rs                — SortedSet (rpds red-black tree ordered by try_compare)
     share_charge.rs              — (crate-private) ShareCharge: per-version gc_size_extra charge for structurally shared collections (full size, or path-copied nodes when derived from a GC-allocated version); vector/HAMT/red-black path-size estimates
     vector.rs                    — PersistentVector (32-way trie + tail buffer)
     hamt/
@@ -85,6 +89,7 @@ pub enum Value {
     // Lazy sequences (Phase 5)
     LazySeq(GcPtr<LazySeq>),   // deferred sequence; forced at most once
     Cons(GcPtr<CljxCons>),     // cons cell with lazy-capable tail
+    ChunkedCons(GcPtr<ChunkedCons>), // view into an array chunk, then the rest of the seq
     // Runtime objects
     Var(GcPtr<Var>),
     Atom(GcPtr<Atom>),
@@ -120,8 +125,13 @@ impl Value {
 }
 ```
 
-`PartialEq` implements cross-type numeric equality (`(= 1 1N)`, `(= 1 1.0)`)
-and sequential collection equality between `List` and `Vector`.
+`PartialEq` implements cross-type numeric equality (`(= 1 1N)`, `(= 1 1.0)`,
+`(= 1.0 1N)`) and sequential collection equality between `List` and `Vector`.
+Integral numbers (`Long`, `BigInt`, whole `Double`) are compared by *exact*
+mathematical value — no float rounding, so `(= 9007199254740993N 9007199254740992.0)`
+is false — which keeps `=` transitive; `ClojureHash` hashes all three the same
+way (Long hash when it fits in `i64`, otherwise the decimal-string hash), so
+equal values always hash equally.
 
 `Display` / `pr_str` produce Clojure-readable output.
 
@@ -361,6 +371,15 @@ pub trait ClojureHash { fn clojure_hash(&self) -> u32; }
 Implemented for `Value` using Murmur3 + JVM `String.hashCode` semantics.
 Whole-number doubles hash like their `Long` equivalent.
 
+`hash.rs` also exports the building blocks:
+
+- `hash_i64(i64) -> u32` — Clojure's `Murmur3.hashLong`: Murmur3 over the low
+  then high 32-bit word (`0` hashes to `0`), so `(hash 1)` is `1392991556` as
+  on the JVM. The words are mixed separately, never XOR-folded first.
+- `hash_u128(u128) -> u32` — the same Murmur3 construction over four words (UUIDs).
+- `hash_string(&str) -> u32`, `murmur3_mix(u32) -> u32` (the `fmix32` finalizer),
+  `hash_combine_ordered`, `hash_combine_unordered`.
+
 ### Collections
 
 | Type | Description | Key operations |
@@ -371,10 +390,40 @@ Whole-number doubles hash like their `Long` equivalent.
 | `PersistentHashMap` | 32-way HAMT index (key→seq) + red-black ordering log (seq→(key,val)); iterates in insertion order | `assoc`, `get`, `dissoc`, `merge`, `iter`, `keys`, `vals` |
 | `PersistentHashSet` | Same index+ordering-log technique; iterates in insertion order | `conj`, `disj`, `contains`, `iter` |
 | `PersistentQueue` | Front-list + rear-vector | `enqueue`, `dequeue`, `peek` |
+| `SortedMap` | Red-black tree, keys ordered by `try_compare` | `try_assoc`, `assoc`, `get`, `dissoc`, `try_from_pairs`, `from_pairs`, `iter`, `keys`, `vals` |
+| `SortedSet` | Red-black tree, elements ordered by `try_compare` | `try_conj`, `conj`, `try_conj_mut`, `conj_mut`, `disj`, `contains`, `try_from_iter`, `iter` |
 
 `PersistentArrayMap::assoc` returns `AssocResult::Array(Self)` while under the
 threshold, or `AssocResult::Promote(Vec<(Value, Value)>)` when the map is full.
 `MapValue::assoc` handles the transparent promotion to `PersistentHashMap`.
+
+#### Sorted-key comparison (`compare`)
+
+```rust
+pub fn try_compare(a: &Value, b: &Value) -> ValueResult<Ordering>;
+```
+
+`try_compare` (re-exported at the crate root) is the one comparison policy for
+`clojure.core/compare`, default `sort`, and the key order of `SortedMap` /
+`SortedSet`. It orders `nil` first, then within a family: booleans, numbers
+(any mix of numeric types, by value — `1` and `1.0` are equivalent), strings,
+characters, keywords and symbols (namespace then name), UUIDs, and vectors
+(element-wise). Metadata is ignored. Every other pair — maps, sets, lists,
+functions, reference types, or values of unrelated families — is an error, so
+a sorted collection never merges two distinct keys (issue #514).
+
+`SortedMap::try_assoc`, `SortedSet::try_conj` / `try_conj_mut`,
+`try_from_pairs` / `try_from_iter`, and `MapValue::try_assoc` /
+`SetValue::try_conj` / `try_conj_mut` report such a key as an error and leave
+the original collection unchanged; user-facing paths (`sorted-map`,
+`sorted-set`, `conj`, `assoc`, `assoc-in`, `into`, compiled `rt_assoc` /
+`rt_conj`) use them. The infallible `assoc` / `conj` / `from_pairs` /
+`FromIterator` forms are for keys known to be comparable and ignore an
+incomparable one. Lookups (`get`, `contains_key`, `contains`) and removals
+(`dissoc`, `disj`) of an incomparable key find nothing.
+
+`Value`'s Rust `Ord` impl is a separate infallible ordering for internal use;
+it is not used for sorted keys.
 
 ### Keyword-argument rest normalization
 
@@ -504,13 +553,15 @@ pub struct CljxFnArity {
     pub params: Vec<Arc<str>>,        // positional param names
     pub rest_param: Option<Arc<str>>, // name after & (if any)
     pub body: Arc<[Form]>,            // forms in this arity's body (shared by clones)
+    pub charge_body: bool,            // false when another closure from the same site pays for `body`
     pub param_hints: Vec<Option<TypeHint>>, // primitive type hint per param (^long, …)
     pub rest_hint: Option<TypeHint>,         // hint on the rest param (rarely used)
     // (also: destructure_params, destructure_rest, ir_arity_id)
 }
 
 pub struct CljxFn {
-    pub name: Option<Arc<str>>,
+    pub name: Option<Arc<str>>,  // bound to the fn inside its own body
+    pub label: Option<Arc<str>>, // for error messages only; set on inline protocol method impls
     pub arities: Vec<CljxFnArity>,
     pub closed_over_names: Vec<Arc<str>>,
     pub closed_over_vals: Vec<Value>,
@@ -520,7 +571,16 @@ pub struct CljxFn {
     pub defining_ns: Arc<str>,
     pub self_ptr: Option<GcPtr<CljxFn>>, // back-pointer for named-fn pointer identity (issue #194)
 }
+impl CljxFn {
+    pub fn display_name(&self) -> &str; // name, else label, else "fn"
+}
 ```
+
+`CljxFnArity::heap_size()` is what `CljxFn::gc_size_extra` charges per arity;
+`body_heap_size()` is its body share, which is 0 when `charge_body` is false.
+Closures re-instantiated from one `fn` source site share their body `Arc`, and
+only the first is charged for it (see `ExpansionCache::claim_function_body_charge`
+in `cljrs-reader`), so N closures account one body, not N.
 
 `is_async` is set by the interpreter when a `fn`/`defn` carries `^:async` (or an
 `{:async true}` attr-map). `CljxFn::new` defaults it to `false`;
@@ -617,7 +677,7 @@ A renamed name is *not* also referred under its original name, matching
 against what core actually defines, and rejecting two names that collide on
 one local name, happens once in `GlobalEnv::set_refer_clojure_filter`.
 
-### `Thunk` / `LazySeq` / `CljxCons` (Phase 5)
+### `Thunk` / `LazySeq` / `CljxCons` / `ChunkedCons` (Phase 5)
 
 ```rust
 pub trait Thunk: std::fmt::Debug + cljrs_gc::Trace {
@@ -635,6 +695,7 @@ pub enum LazySeqState {
     Realizing { owner: Realizer, thunk: Rc<dyn Thunk> },
     Forced(Value),
     Error(String),
+    Thrown(Value), // thunk threw a Clojure value; cached and traced
 }
 pub struct LazySeq { pub state: TrackedMutex<LazySeqState> }
 impl LazySeq {
@@ -644,15 +705,33 @@ impl LazySeq {
     pub fn error(&self) -> Option<String>;
 }
 pub struct CljxCons { pub head: Value, pub tail: Value }
+
+pub struct ChunkedCons { /* shared array, offset, rest */ }
+impl ChunkedCons {
+    pub fn seq(items: Vec<Value>, rest: Value) -> Value; // `rest` when items is empty
+    pub fn head(&self) -> &Value;
+    pub fn chunk(&self) -> &[Value];                     // elements left, head included
+    pub fn rest(&self) -> &Value;                        // what follows the chunk
+    pub fn tail(&self) -> Value;                         // seq after head
+    pub fn with_rest(&self, rest: Value) -> Value;       // same array, new rest
+}
 ```
+
+A chunked seq is a `ChunkedCons`: views into one chunk share its array, so stepping copies
+no elements and native code reads a chunk as a slice. A view is never empty.
 
 `Thunk` implementations live in `cljrs-runtime`, so this crate needs no evaluator dependency.
 The realization state retains the traced thunk while user code runs without the cell lock.
 Other fibers wait for the result. Cancellation or a panic restores `Pending` and wakes waiters so another reader can retry.
 A thunk reports cancellation as `ValueError::Cancelled`, which is returned typed and never
 cached; returning an error (rather than unwinding) keeps a caller's locks unpoisoned.
+A thunk error of `ValueError::Thrown(v)` (a Clojure `throw` / `ex-info`) is published like a
+forced result, cached as `Thrown(v)`, and returned as `ValueError::Thrown(v)` to this and
+every later reader, so `catch` sees the original exception with its `ex-data`.
 Any other thunk error is cached as its message and returned as `ValueError::Other`, so a
 real exception raised during cancellation cleanup is still an ordinary, catchable error.
+`LazySeq::error()` reports a cached thrown value by its display form. `Delay` caches
+failures the same way.
 
 `Realizer` identifies both monitor owners and realization owners.
 `ensure_can_wait` rejects a carrier wait on a fiber that needs the same thread to resume.
@@ -718,6 +797,7 @@ pub struct TypeInstance {
     pub fields: MapValue,                          // keyword → value (immutable fields)
     pub mutable: Option<GcPtr<crate::types::Atom>>, // keyword → value, deftype only
     pub kind: DatatypeKind,                        // Record | Type | Reify
+    pub methods: Option<InstanceMethods>,          // reify only
 }
 
 pub enum DatatypeKind { Record, Type, Reify }
@@ -731,7 +811,9 @@ impl DatatypeKind {
 Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors),
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
-(returns new TypeInstance), and `count`.
+(returns new TypeInstance), and `count`.  `assoc` goes through
+`TypeInstance::with_fields(&self, MapValue) -> ValueResult<TypeInstance>`,
+which refuses a `reify` instance, as Clojure does.
 
 `kind` says which of the three forms produced the instance.  It is an enum and
 not a `record: bool` because the three answer *different* questions and no two
@@ -763,6 +845,13 @@ The metadata rule matches the JVM, where a `deftype` class implements neither
 `tests/cljrs/cljrs/lang_test/record_predicate.cljc`, with no reader conditional
 — the two runtimes agree.
 
+`methods` holds the impls of a `reify` instance, which close over the locals of
+the evaluation that made it.  Protocol dispatch, `satisfies?` and the compiled
+dispatch cache read them through `Value::instance_methods()` before the
+per-type table of the `Protocol`.  An instance with `methods` equals only
+itself, hashes by identity, and does not cross an isolate boundary (as for a
+fn).  `with-meta` copies share the table and so stay equal.
+
 `mutable` holds a `deftype`'s `^:unsynchronized-mutable` / `^:volatile-mutable`
 fields in one interior-mutable cell — an `Atom` over a keyword→value map — so
 `set!` updates them in place and every clone of the instance sees the write.
@@ -772,6 +861,22 @@ Instances are `!Send`, so one shared cell needs no stronger volatility than an
 and `with-meta` carry the cell through; `serialize` folds the slot *values*
 into the field map and `deserialize` restores `mutable: None`, since mutability
 itself is runtime state that does not cross a clone boundary.
+
+```rust
+pub struct InstanceMethod {
+    pub protocol: GcPtr<Protocol>,
+    pub name: Arc<str>,
+    pub function: Value,
+}
+pub struct InstanceMethods(/* Arc<[InstanceMethod]> */);
+impl InstanceMethods {
+    pub fn new(methods: Vec<InstanceMethod>) -> Self;
+    pub fn implements(&self, protocol: &GcPtr<Protocol>) -> bool;
+    pub fn get(&self, protocol: &GcPtr<Protocol>, name: &str) -> Option<&Value>;
+    pub fn identity(&self) -> *const ();
+}
+impl Value { pub fn instance_methods(&self) -> Option<&InstanceMethods>; }
+```
 
 ### `Volatile` / `Delay` / `CljxPromise` / `CljxFuture` / `Agent` (Phase 7)
 
@@ -788,6 +893,7 @@ pub enum DelayState {
     Realizing { owner: Realizer, thunk: Rc<dyn Thunk> },
     Forced(Value),
     Error(String),
+    Thrown(Value), // as LazySeqState::Thrown
 }
 pub struct Delay { pub state: TrackedMutex<DelayState> }
 impl Delay {
@@ -859,6 +965,12 @@ pub struct Protocol {
     /// Set by `(defprotocol Name :extend-via-metadata true ...)`; see dispatch
     /// note below.
     pub extend_via_metadata: bool,
+    // (private: the type tags of the `reify` forms that implement it)
+}
+impl Protocol {
+    pub fn add_reify_tag(&self, tag: &Arc<str>);
+    /// `extends?`: a direct impl or a `reify` form, without the Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool;
 }
 
 pub struct ProtocolMethod {
@@ -957,8 +1069,15 @@ pub enum CloneError {
     /// of gas; callers surface these as the uncatchable `ValueError` kinds.
     Cancelled,
     GasExhausted,
-    /// A byte-bounded isolate channel has no room for the message.
+    /// The value contains itself through an object array, lazy seq, delay or
+    /// mutable record field (issue #517); `type_name` names the re-entered node.
+    Cyclic { type_name: &'static str },
+    /// A byte-bounded isolate channel has no room for the message.  `bytes`
+    /// is a lower bound when the send was refused while still staging.
     Full { bytes: usize, queued: usize, limit: usize },
+    /// The wire form would exceed the limit it was staged against; staging
+    /// stopped after counting `at_least` bytes.
+    TooLarge { at_least: usize, limit: usize },
     /// The strict process governor refused the message's queue charge.
     MemoryLimitExceeded(cljrs_gc::MemoryLimitExceeded),
 }
@@ -968,8 +1087,25 @@ pub enum CloneError {
 pub fn resource_value_error(error: &CloneError) -> Option<ValueError>;
 
 /// Convert a Value to SerializedValue.  Returns CloneError for mutable state,
-/// closures, native resources, and other non-shareable types.
+/// closures, native resources, and other non-shareable types.  Object arrays
+/// (and forced delays) are copied out under their lock, which is released
+/// before elements are serialized, so a lazy element may read or write its own
+/// array; the copy is a traced snapshot root.  A cycle through a mutable or
+/// lazy node is rejected with `CloneError::Cyclic`; a repeated acyclic
+/// reference is copied once per occurrence (aliasing is not preserved).
 pub fn serialize(v: &Value) -> Result<SerializedValue, CloneError>;
+
+/// A staged message: its wire form, exact wire size, and the governor
+/// charge covering exactly that many bytes.
+pub struct StagedMessage { pub value: SerializedValue, pub wire_size: usize, pub charge: MemoryCharge }
+
+/// Serialize within `limit` wire bytes.  Each node's bytes are counted and
+/// charged to the governor under `class` *before* it is allocated, so a
+/// value whose shared parts expand past `limit` fails with `TooLarge` after
+/// at most `limit` bytes of work and allocation (issue #518); a strict
+/// refusal fails with `MemoryLimitExceeded`; failures return the charge.
+pub fn serialize_staged(v: &Value, limit: usize, class: MemoryClass)
+    -> Result<StagedMessage, CloneError>;
 
 /// Allocate a fresh Value in the *current* GC heap from a SerializedValue.
 /// Infallible — non-shareable types are rejected at serialize time.
@@ -1060,6 +1196,15 @@ The boundary catches only that payload. Ordinary panics and fiber cancellation c
 The evaluator and compiler ABI also install realization boundaries.
 Rust embedders can use `realization::catch(|| format!("{value}"))` for fallible printing.
 
+`realization::resume_exhausted` starts an unwind when a Rust trait cannot
+return an error. `realization::catch_value` catches this unwind and returns
+`ValueError::GasExhausted`.
+
+`realization::with_work(charge, operation)` installs a traversal checkpoint
+for the duration of an operation. The operation must support a safe unwind.
+The `charge` function must return a status without unwinding. The runtime
+suspends the current traversal checkpoint during a lazy sequence callback.
+
 `realization::check_stack()` fails through the same payload when the running fiber is within
 `cljrs_gc::fiber::NATIVE_STACK_MARGIN` of its guard page. `Value`'s `PartialEq`, `ClojureHash`,
 `Ord`, and `pr_str` call it on entry, so printing, comparing, or hashing deeply nested data on a
@@ -1094,6 +1239,22 @@ checks arity and rejects a missing adapter before execution.
 Typed interop exports install an adapter that enforces `Send + 'static` for worker inputs and outputs.
 Ordinary `func` calls retain their original behavior.
 
+## Consuming native functions
+
+`NativeFn` also has an optional `consuming_func: Option<NativeConsumingFn>` field,
+where `NativeConsumingFn = Arc<dyn Fn(&mut [Value]) -> ValueResult<Value>>`.
+Every other constructor leaves it empty; struct literals must set it (usually `None`).
+
+`NativeFn::consuming(name, arity, func: fn(&mut [Value]) -> ValueResult<Value>) -> NativeFn`
+registers a function that may take ownership of argument slots. A caller that owns a
+fixed, GC-rooted argument buffer (the runtime's `apply_value`) lends it mutably; the
+callee may move a value into storage it roots itself and leave `Value::Nil` behind, so
+the caller's frame stops pinning it (core `reduce` retires its collection so a consumed
+lazy prefix is collectable). The slice cannot be resized, so the caller's root stays
+valid. `func` is a borrowing adapter that copies the arguments first; there the caller's
+own slots keep everything alive. The property travels with the function object, so
+aliases keep it.
+
 In `no-gc` builds, `publish::publish_value` retains backing scopes at explicit program-lifetime boundaries.
 All values preserve identity and laziness; publication does not serialize them.
 `publish::publish_return(value)` transfers results into the caller or its active `ReadScope`.
@@ -1122,12 +1283,19 @@ Returned updates acquire caller ownership before the cell can replace its payloa
 This snapshot exposes `value: Value` and keeps its no-GC backing scopes alive until drop.
 Its `protect_current()` method transfers ownership to the caller. Native GC callers still require normal value roots across collections.
 
-`Atom::compare_and_set(&self, expected: &Value, value: Value) -> bool` rejects an unequal initial snapshot before publication.
+`Atom::compare_and_set(&self, expected: &Value, value: Value) -> bool` matches by identity (`Value::identical`, Clojure's `compareAndSet` contract), so it never runs user code or realizes lazy values under the atom's lock; a non-identical snapshot is rejected before publication.
 The public `value` field remains available for compatibility. Direct writes bypass ownership preparation.
 Use `reset`, `compare_and_set`, or `Var::bind` for writes.
 Scalar vectors maintain a summary so ownership tracing skips their elements.
 Unobserved future failures warn on drop, including resource failures. Internal thread delivery futures count as observed.
 Bounded invocations retain their original allocation rules.
+
+`NativeFn::shape: Option<Arc<CompiledShape>>` is set on a compiled Clojure
+closure (IR, JIT or AOT) so that `apply` can choose an arity without realizing
+its whole argument seq; struct literals for Rust callables set it to `None`.
+`CompiledShape { max_fixed: Option<usize>, variadic: Option<(usize, NativeFnFunc)> }`
+holds the widest fixed arity, and the variadic arity's required count with an
+entry point that takes `(fixed…, rest)`.
 
 `NativeFn::captures: Arc<[Value]>` records managed values retained by a Rust callable.
 `NativeFn::diagnostic_id: cljrs_gc::fiber::NativeDiagnosticId` caches the function's
@@ -1206,7 +1374,7 @@ Key hashing stays in the existing realization-safe mutation path.
 Managed `persistent!` borrows the containing region. Rust stack containers protect the returned graph instead.
 This fallback permits those results to outlive the temporary container.
 
-`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache.
+`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache. `Protocol::lookup_implementation(tag: &str, method: &str)` resolves a method: the exact type's extension if there is one, else `Object` for a non-nil value, else a ClojureScript-style `default` extension for any value. `Protocol::implements_type(tag: &str)` checks type support using the same fallbacks.
 `Protocol::protect_implementation(tag: &str, method: &str)` borrows the cache without formatting a key.
 `MultiFn::set_method(key: String, value: Value)` and `remove_method(key: &str) -> bool` maintain method ownership.
 Use these methods when modifying managed implementation tables.

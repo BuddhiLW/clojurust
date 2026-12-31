@@ -211,8 +211,10 @@ fn test_arithmetic() {
 (println (- 10 4))
 (println (* 6 7))
 (println (/ 15 3))
+(println (/ 3 2))
+(println (try (/ 1 0) (catch Exception e (ex-message e))))
 "#,
-        "5\n6\n42\n5",
+        "5\n6\n42\n5\n3/2\ndivide by zero",
     );
 }
 
@@ -553,9 +555,10 @@ fn test_vector_ops() {
   (println (count v))
   (println (nth v 0))
   (println (nth v 2))
+  (println (try (nth v 3) (catch Exception e (ex-message e))))
   (println (conj v 4)))
 "#,
-        "3\n1\n3\n[1 2 3 4]",
+        "3\n1\n3\nindex out of bounds: 3 >= 3\n[1 2 3 4]",
     );
 }
 
@@ -891,9 +894,9 @@ fn test_str_concat() {
         r#"
 (println (str "a" "b" "c"))
 (println (str 1 "-" 2 "-" 3))
-(println (str nil))
+(println (str "[" (str nil) "]"))
 "#,
-        "abc\n1-2-3\nnil",
+        "abc\n1-2-3\n[]",
     );
 }
 
@@ -1012,6 +1015,47 @@ fn test_next_returns_nil_when_exhausted() {
 (println "done")
 "#,
         "nil\ntrue\nnil\n1\n2\n3\n10\n20\ndone",
+    );
+}
+
+#[test]
+fn test_next_on_lazy_sequences() {
+    // Issue #500: an exhausted lazy tail printed as nil but remained truthy,
+    // adding a spurious nil element to loops that terminate on `next`.
+    assert_output(
+        "next_lazy_sequences",
+        r#"
+(defn walk [xs]
+  (loop [remaining (seq xs) result []]
+    (if remaining
+      (recur (next remaining) (conj result (first remaining)))
+      result)))
+(println (nil? (next (take 1 [:a]))))
+(println (nil? (next (take 2 [:a]))))
+(println (nil? (seq (rest (take 2 [:a])))))
+(println (nil? (seq (next (take 2 [:a])))))
+(println (nil? (next (take 2 (list :a)))))
+(println (nil? (next (take 2 (range 1)))))
+(println (nil? (next (take-while any? [:a]))))
+(println (nil? (next (map identity [:a]))))
+(println (if (next (take 2 [:a])) :extra :done))
+(println (walk (take 3 [:a :b])))
+(println (walk (take 0 [:a])))
+(println (nil? (seq (lazy-seq nil))))
+(println (nil? (seq (lazy-seq (list)))))
+(println (nil? (seq (lazy-seq (lazy-seq nil)))))
+(println (nil? (next (cons :a (lazy-seq nil)))))
+(println (walk (lazy-seq (lazy-seq [:a :b]))))
+(def forced (atom 0))
+(def xs (lazy-seq (do (swap! forced inc)
+                     (cons :a (lazy-seq (do (swap! forced inc) (list :b)))))))
+(println @forced)
+(println (first (seq xs)) @forced)
+(println (first (seq xs)) @forced)
+(println (first (next xs)) @forced)
+(println (nil? (next (next xs))) @forced)
+"#,
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n:done\n[:a :b]\n[]\ntrue\ntrue\ntrue\ntrue\n[:a :b]\n0\n:a 1\n:a 1\n:b 2\ntrue 2",
     );
 }
 
@@ -1360,7 +1404,7 @@ fn test_variadic_multi_arity() {
 
 /// Compile a multi-file program. `deps` is a list of (filename, source) pairs
 /// for dependency files. The main file requires them via `ns`/`require`.
-#[cfg(feature = "aot_full_test")]
+#[allow(dead_code)]
 fn compile_and_run_multi(name: &str, main_source: &str, deps: &[(&str, &str)]) -> String {
     let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -2565,7 +2609,7 @@ fn test_clojure_test_with_failure() {
 
 /// Build a two-commit git fixture and return `(dir, src_dir, sha_v1)`.
 /// `src/mylib.cljrs` — v1: `the-answer` = 1; v2 (HEAD): `the-answer` = 2.
-#[cfg(feature = "aot_full_test")]
+/// Both versions have `bump`, a counter over an atom in the namespace.
 fn make_versioned_lib_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
     use std::path::Path;
 
@@ -2601,7 +2645,8 @@ fn make_versioned_lib_repo() -> (tempfile::TempDir, std::path::PathBuf, String) 
     let lib_file = src_dir.join("mylib.cljrs");
     std::fs::write(
         &lib_file,
-        "(def the-answer 1)\n(defn describe [] (str \"v\" the-answer))\n",
+        "(def the-answer 1)\n(defn describe [] (str \"v\" the-answer))\n\
+         (def state (atom 0))\n(defn bump [] (swap! state inc))\n",
     )
     .unwrap();
     git_ok(&root, &["add", "."]);
@@ -2619,7 +2664,8 @@ fn make_versioned_lib_repo() -> (tempfile::TempDir, std::path::PathBuf, String) 
 
     std::fs::write(
         &lib_file,
-        "(def the-answer 2)\n(defn describe [] (str \"v\" the-answer))\n",
+        "(def the-answer 2)\n(defn describe [] (str \"v\" the-answer))\n\
+         (def state (atom 0))\n(defn bump [] (swap! state inc))\n",
     )
     .unwrap();
     git_ok(&root, &["add", "."]);
@@ -3017,13 +3063,15 @@ fn test_lazy_realization_errors() {
   [(try (count (broken)) (catch Exception _ :count))
    (try (first (broken)) (catch Exception _ :first))
    (try (rest (broken)) (catch Exception _ :rest))
+   (try (seq (broken)) (catch Exception _ :seq))
+   (try (next (cons :a (broken))) (catch Exception _ :next))
    (try (apply vector (broken)) (catch Exception _ :apply))
    (try (into [] (map identity (broken))) (catch Exception _ :into))
    (try (= (broken) '(1)) (catch Exception _ :equal))
    (try (hash (broken)) (catch Exception _ :hash))
    (try (pr-str (broken)) (catch Exception _ :print))])
 "#,
-        "[:count :first :rest :apply :into :equal :hash :print]",
+        "[:count :first :rest :seq :next :apply :into :equal :hash :print]",
     );
 }
 
@@ -3196,4 +3244,423 @@ fn aot_uncaught_top_level_throw_stops_before_main() {
     assert!(!stdout.contains(":main-must-not-run"), "{stdout}");
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(!std::fs::read_to_string(stats).unwrap().is_empty());
+}
+
+// ── spawn-isolate ───────────────────────────────────────────────────────────
+
+/// `spawn-isolate` in an AOT binary: every isolate builds its own runtime in
+/// the harness and loads its entry point from code compiled into the binary.
+///
+/// One program covers an entry point in a compiled dependency, an isolate that
+/// spawns another, a thrown `ex-info`, channel ends moved to the new isolate,
+/// an entry point in the program's own (entry) namespace, and a namespace that
+/// is not in the binary. The expected output is what `cljrs run` prints for
+/// the same sources.
+#[test]
+fn aot_spawn_isolate_loads_compiled_namespaces_in_each_isolate() {
+    let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let project = tempfile::tempdir().unwrap();
+    let src_dir = project.path().join("src");
+    std::fs::create_dir_all(src_dir.join("demo")).unwrap();
+    std::fs::write(
+        src_dir.join("demo/work.cljrs"),
+        r#"
+(ns demo.work
+  (:require [clojure.core.async :refer [spawn-isolate isolate-put! isolate-take!]]))
+(defn square [n] (* n n))
+(defn nested [n] @(spawn-isolate 'demo.work/square n))
+(defn boom [n] (throw (ex-info "boom" {:n n})))
+(defn echo [rx tx] (isolate-put! tx (update @(isolate-take! rx) :n inc)) :done)
+"#,
+    )
+    .unwrap();
+    let source = src_dir.join("demo/main.cljrs");
+    std::fs::write(
+        &source,
+        r#"
+(ns demo.main
+  (:require [clojure.core.async :refer [spawn-isolate isolate-chan isolate-put! isolate-take!]]
+            [demo.work :as work]))
+(println :top-level)
+(defn local [m] (assoc m :via :entry-ns (:k m) (count (:xs m))))
+(defn -main [& args]
+  (println (mapv deref (mapv #(spawn-isolate 'demo.work/square %) [2 3 4])))
+  (println @(spawn-isolate 'demo.work/nested 5))
+  (println (try @(spawn-isolate 'demo.work/boom 7) (catch Exception e (ex-data e))))
+  (let [[to-tx to-rx] (isolate-chan)
+        [from-tx from-rx] (isolate-chan)
+        done (spawn-isolate 'demo.work/echo to-rx from-tx)]
+    (isolate-put! to-tx {:n 1})
+    (println @(isolate-take! from-rx) @done))
+  (println @(spawn-isolate 'demo.main/local {:k :len :xs [1 2 3]}))
+  (println (try @(spawn-isolate 'demo.missing/f) (catch Exception _ :not-loadable))))
+"#,
+    )
+    .unwrap();
+    let binary = project.path().join("spawn-isolate");
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn({
+            let source = source.clone();
+            let binary = binary.clone();
+            move || {
+                cljrs_compiler::aot::compile_file(&source, &binary, &common::session(vec![src_dir]))
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let stdout = run_binary("spawn-isolate", &binary);
+    assert_eq!(
+        stdout.trim(),
+        // The second `:top-level` is the isolate that loads `demo.main`: its
+        // top-level forms run again there, and `-main` does not.
+        ":top-level\n\
+         [4 9 16]\n\
+         25\n\
+         {:n 7}\n\
+         {:n 2} :done\n\
+         :top-level\n\
+         {:k :len, :xs [1 2 3], :via :entry-ns, :len 3}\n\
+         :not-loadable",
+        "{stdout}"
+    );
+}
+
+/// `spawn-isolate` in a compiled test binary (`cljrs test` AOT): the harness
+/// installs an isolate factory too, and a test namespace is loadable in the
+/// new isolate from the source bundled into the binary.
+#[test]
+fn aot_test_harness_spawns_isolates() {
+    let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join("tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("isolate_test.cljrs"),
+        r#"
+(ns isolate-test
+  (:require [clojure.test :refer [deftest is]]
+            [clojure.core.async :refer [spawn-isolate]]))
+(defn add [a b] (+ a b))
+(deftest spawns
+  (is (= 42 @(spawn-isolate 'isolate-test/add 40 2))))
+"#,
+    )
+    .unwrap();
+    let bin = project.path().join("isolate_tests");
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn({
+            let dir = dir.clone();
+            let bin = bin.clone();
+            move || cljrs_compiler::aot::compile_test_harness(&dir, &bin, &[])
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let stdout = run_binary("isolate_tests", &bin);
+    assert!(stdout.contains("1 passed, 0 failed, 0 errors"), "{stdout}");
+}
+
+/// A versioned symbol resolves once per isolate, not once per process.
+///
+/// AOT object code is shared by every isolate, so one call site
+/// (`mylib/bump@sha` inside `tick`) runs on the main isolate and on a spawned
+/// one. Each must get the function from its own copy of the pinned namespace:
+/// the spawned isolate counts from 1 and leaves the main isolate's counter
+/// alone. A value cached in the call site itself would hand the main
+/// isolate's function, with its atom, to the other thread.
+#[test]
+fn aot_versioned_symbols_resolve_per_isolate() {
+    let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_repo_dir, lib_src_dir, sha) = make_versioned_lib_repo();
+    let project = tempfile::tempdir().unwrap();
+    let src_dir = project.path().join("src");
+    std::fs::create_dir_all(src_dir.join("app")).unwrap();
+    let source = src_dir.join("app/main.cljrs");
+    std::fs::write(
+        &source,
+        format!(
+            r#"
+(ns app.main
+  (:require [clojure.core.async :refer [spawn-isolate]]))
+(defn tick [] (mylib/bump@{sha}))
+(defn -main [& _]
+  (println (tick) (tick))
+  (println (mapv deref (mapv (fn [_] (spawn-isolate 'app.main/tick)) (range 3))))
+  (println (tick)))
+"#
+        ),
+    )
+    .unwrap();
+    let binary = project.path().join("versioned-isolates");
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn({
+            let source = source.clone();
+            let binary = binary.clone();
+            move || {
+                cljrs_compiler::aot::compile_file(
+                    &source,
+                    &binary,
+                    &common::session(vec![src_dir, lib_src_dir]),
+                )
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let stdout = run_binary("versioned-isolates", &binary);
+    assert_eq!(stdout.trim(), "1 2\n[1 1 1]\n3", "{stdout}");
+}
+
+// ── Compiled helpers must agree with the interpreter ─────────────────────────
+
+/// The `rt_*` bridges have native fast paths for common types.  Each of these
+/// inputs misses the fast path, and used to get nil, false or the input back.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_collection_ops_handle_uncommon_inputs() {
+    assert_output(
+        "uncommon_inputs",
+        r#"
+(defn do-assoc [c k v] (assoc c k v))
+(defn do-conj [c v] (conj c v))
+(defn do-get [c k] (get c k))
+(defn do-lt [a b] (< a b))
+(defn do-seq [c] (seq c))
+(defn do-cons [x c] (cons x c))
+(defn do-empty [c] (empty? c))
+(defn -main [& _]
+  (println (do-assoc [1 2 3] 1 :b) (do-assoc nil :a 1))
+  (println (do-conj nil 1) (do-conj {} [:a 1]))
+  (println (do-get #{:a} :a) (do-get "abc" 1))
+  (println (do-lt 1 (/ 3 2)) (do-lt 1 (bigint "100000000000000000000")))
+  (println (vector? (do-seq [1 2])) (do-cons 0 [1 2]))
+  (println (do-empty "") (do-empty [1])))
+"#,
+        "[1 :b 3] {:a 1}\n(1) {:a 1}\n:a b\ntrue true\nfalse (0 1 2)\ntrue false",
+    );
+}
+
+/// A named `defn` takes the Var it recurses through as a hidden first
+/// parameter.  Region promotion passed the function value there instead.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_recursive_fn_with_discarded_collection_result() {
+    assert_output(
+        "recursive_region",
+        r#"
+(defn tree [d] (if (zero? d) [nil nil] [(tree (dec d)) (tree (dec d))]))
+(defn -main [& _]
+  (dotimes [_ 3] (tree 3))
+  (println :ok))
+"#,
+        ":ok",
+    );
+}
+
+/// Allocations made under a long-running compiled `-main`, through both loop
+/// back-edges and direct calls, must be collectable, and what is still live
+/// must survive the collections.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_loop_and_call_temporaries_are_reclaimed() {
+    let source = r#"
+(defn pick [n] (first [[n (str "s" n)] :x]))
+(defn tree [d] (if (zero? d) [nil nil] [(tree (dec d)) (tree (dec d))]))
+(defn size [t] (let [[l r] t] (if l (+ 1 (size l) (size r)) 1)))
+(defn -main [& _]
+  (let [keep (tree 6)]
+    (loop [i 0, last-pick (pick 0), total 0]
+      (if (< i 3000)
+        (let [p (pick i)]
+          (when-not (= (nth last-pick 1) (str "s" (nth last-pick 0)))
+            (println "corrupt" i))
+          (recur (inc i) p (+ total (size (tree 4)))))
+        (println total (size keep) (nth last-pick 1))))))
+"#;
+    assert_output("reclaim", source, "93000 127 s2999");
+
+    let dir = std::env::temp_dir().join("cljrs_aot_tests");
+    let stats = dir.join("reclaim_gc_stats.txt");
+    let output = Command::new(dir.join("reclaim_bin"))
+        .env("CLJRS_MEMORY_SOFT_LIMIT_MB", "4")
+        .env("CLJRS_GC_STATS", &stats)
+        .output()
+        .expect("run reclaim binary");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "93000 127 s2999"
+    );
+
+    let report = std::fs::read_to_string(&stats).expect("GC stats");
+    let count = |label: &str| -> u64 {
+        report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {label} in:\n{report}"))
+    };
+    let allocated = report
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("GC allocations:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .expect("allocation count");
+    assert!(
+        count("Objects freed by GC:") > allocated / 2,
+        "most temporaries should be freed:\n{report}"
+    );
+}
+
+/// Issue #557: aliases resolve at compile time, in nested and mapped
+/// functions and in `#'` var refs.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_namespace_aliases_in_nested_fns() {
+    assert_output(
+        "nested_aliases",
+        r##"
+(ns nested.aliases (:require [clojure.string :as s]))
+(defn f [parts] (map (fn [x] (s/trimr x)) parts))
+(defn g [parts] (mapv (fn [x] ((fn [y] (s/trimr y)) x)) parts))
+(defn h [] (mapv (fn [_] #'s/trimr) [1]))
+(println (doall (f ["abc  "])) (g ["de  "]) ((first (h)) "fg  "))
+"##,
+        r#"(abc) [de] fg"#,
+    );
+}
+
+/// Issue #557: compiled functions and closures with many physical arguments
+/// (the rest list and captures count) work through every call route.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_many_argument_functions() {
+    assert_output(
+        "many_args",
+        r##"
+(defn f9 [p0 p1 p2 p3 p4 p5 p6 p7 p8] [p0 p1 p2 p3 p4 p5 p6 p7 p8])
+(defn f20 [p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19] (+ p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19))
+(defn r8 [p0 p1 p2 p3 p4 p5 p6 p7 & more] [p7 more])
+(defn make [n] (let [c0 (+ n 0) c1 (+ n 1) c2 (+ n 2) c3 (+ n 3) c4 (+ n 4) c5 (+ n 5) c6 (+ n 6) c7 (+ n 7) c8 (+ n 8) c9 (+ n 9) c10 (+ n 10) c11 (+ n 11) c12 (+ n 12) c13 (+ n 13) c14 (+ n 14) c15 (+ n 15) c16 (+ n 16) c17 (+ n 17) c18 (+ n 18) c19 (+ n 19)] (fn [p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 & more] [(+ c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19) p11 more])))
+(println (f9 1 2 3 4 5 6 7 8 9) (apply f9 [1 2 3 4 5 6 7 8 9]))
+(println (f20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) (apply f20 [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20]))
+(println (r8 1 2 3 4 5 6 7 8 9 10) (apply r8 [1 2 3 4 5 6 7 8]))
+(println ((make 100) 1 2 3 4 5 6 7 8 9 10 11 12 13))
+"##,
+        r#"[1 2 3 4 5 6 7 8 9] [1 2 3 4 5 6 7 8 9]
+210 210
+[8 (9 10)] [8 nil]
+[2190 12 (13)]"#,
+    );
+}
+
+/// Issue #557: compiled code realizes only as much of `apply`'s final argument
+/// as choosing an arity needs.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_lazy_apply() {
+    assert_output(
+        "lazy_apply",
+        include_str!("../../../tests/fixtures/lazy_apply.cljc"),
+        "done",
+    );
+}
+
+/// A function too wide for compiled code is rejected when compiling rather
+/// than failing when the binary calls it.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_rejects_functions_wider_than_the_native_maximum() {
+    let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("too_wide.cljrs");
+    let bin = dir.path().join("too_wide_bin");
+    let params: String = (0..=cljrs_ir::MAX_NATIVE_ARITY)
+        .map(|i| format!("p{i} "))
+        .collect();
+    std::fs::write(&src, format!("(defn wide [{params}] p0)\n(println :ok)\n")).unwrap();
+    let error = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            cljrs_compiler::aot::compile_file(&src, &bin, &common::session(vec![]))
+                .err()
+                .map(|e| format!("{e:?}"))
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("compilation should fail");
+    assert!(error.contains("native arguments"), "{error}");
+}
+
+// ── Record constructors (issue #557) ─────────────────────────────────────
+
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_record_constructor_syntax() {
+    let out = compile_and_run_multi(
+        "record_ctors",
+        r#"
+(ns record-ctors
+  (:require [ctors.shapes :as s :refer [Box boxed]]))
+(defrecord Local [x])
+(defn make [v] [(Box. v) (new s/Box v) (ctors.shapes.Box. v) (boxed v) (Local. v) (new Local v)])
+(defn shadowed [] (let [Local. (fn [x] x)] (Local. :shadowed)))
+(println (loop [i 0 acc nil]
+           (if (< i 200) (recur (inc i) (mapv :value (take 4 (make i)))) acc)))
+(println (map :x (drop 4 (make 7))))
+(println (= (s/->Box 1) (first (make 1))) (shadowed))
+(println (ex-message (java.lang.Exception. "boom")) (ex-message (new Exception "bang")))
+"#,
+        &[(
+            "ctors/shapes.cljrs",
+            r#"
+(ns ctors.shapes)
+(defrecord Box [value])
+(defmacro boxed [x] `(Box. ~x))
+"#,
+        )],
+    );
+    assert_eq!(
+        out.trim(),
+        "[199 199 199 199]\n(7 7)\ntrue :shadowed\nboom bang"
+    );
+}
+
+// ── `:use` (issue #557) ──────────────────────────────────────────────────
+
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_ns_use() {
+    let out = compile_and_run_multi(
+        "ns_use",
+        r#"
+(ns ns-use
+  (:use clojure.set
+        [uselib.core :only [alpha] :rename {alpha a}]
+        (uselib [other :exclude [hidden-one]])))
+(use '[uselib.top :only (top)])
+(println (loop [i 0 acc nil]
+           (if (< i 200) (recur (inc i) [(a) (delta) (top) (count (union #{1} #{2}))]) acc)))
+"#,
+        &[
+            (
+                "uselib/core.cljrs",
+                "(ns uselib.core (:use uselib.deep)) (defn alpha [] (deep))",
+            ),
+            ("uselib/deep.cljrs", "(ns uselib.deep) (defn deep [] :deep)"),
+            (
+                "uselib/other.cljrs",
+                "(ns uselib.other) (defn delta [] :delta) (defn hidden-one [] 1)",
+            ),
+            ("uselib/top.cljrs", "(ns uselib.top) (defn top [] :top)"),
+        ],
+    );
+    assert_eq!(out.trim(), "[:deep :delta :top 2]");
 }

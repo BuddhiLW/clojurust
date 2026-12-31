@@ -150,7 +150,64 @@ where
 pub(crate) type CallbackDispatch =
     fn(Arc<GlobalEnv>, Arc<str>, bool, &Value, Vec<Value>) -> ValueResult<Value>;
 
+/// Call `f` with `args` from native code.
+///
+/// The result (or thrown value) is rooted in the caller's current allocation
+/// frame, as if the caller had allocated it, so a native caller may keep it
+/// in plain Rust storage — e.g. buffer keys across later callbacks and
+/// collections — until its own frame ends. A hot loop that roots each result
+/// itself should use [`invoke_owned`] instead, so per-call results do not
+/// accumulate in that frame.
 pub fn invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
+    let result = invoke_unscoped(f, args);
+    match &result {
+        Ok(value) | Err(ValueError::Thrown(value)) => cljrs_gc::retain_in_alloc_frame(value),
+        Err(_) => {}
+    }
+    result
+}
+
+/// [`invoke`] for `(apply f … tail)`: the last of `args` is the seq of the
+/// remaining arguments, realized only as far as `f` needs
+/// (see [`crate::env::apply_seq`]).
+pub fn invoke_apply(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
+    let (globals, ns) = capture_eval_context()
+        .ok_or_else(|| ValueError::Other("invoke called outside eval context".into()))?;
+    let mut env = Env::new(globals, &ns);
+    let result = crate::interp::eval::with_read_scope(|| {
+        crate::env::apply_seq::apply_to_seq(f, args, &mut env)
+    })
+    .map_err(eval_error_to_value_error);
+    match &result {
+        Ok(value) | Err(ValueError::Thrown(value)) => cljrs_gc::retain_in_alloc_frame(value),
+        Err(_) => {}
+    }
+    result
+}
+
+/// Call `f` with `args`, transferring the arguments and releasing every
+/// allocation root the call leaves behind.
+///
+/// Unlike [`invoke`], nothing the callee allocated — including the returned
+/// value — stays rooted once this returns. The caller must store the result
+/// in rooted storage before its next GC-capable operation (allocation alone
+/// does not collect; safepoints, callbacks and lazy realization can).
+///
+/// A thrown value is the exception: it is re-rooted in the caller's frame, as
+/// [`invoke`] does, so it survives however far it unwinds before a `catch`
+/// binds it. Throws are rare, so this cannot accumulate in a hot loop.
+pub fn invoke_owned(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
+    let result = {
+        let _frame = cljrs_gc::push_alloc_frame();
+        invoke_unscoped(f, args)
+    };
+    if let Err(ValueError::Thrown(value)) = &result {
+        cljrs_gc::retain_in_alloc_frame(value);
+    }
+    result
+}
+
+fn invoke_unscoped(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
     let (globals, ns, is_async) = EVAL_CONTEXT.with(|stack| {
         let s = stack.borrow();
         let ec = s
@@ -187,7 +244,7 @@ pub(crate) fn invoke_in_host(
             if let Some(fut) = crate::env::apply::dispatch_if_async(f, &args, &env) {
                 Ok(fut)
             } else {
-                env.call_cljrs_fn(cljx_fn.get(), &args)
+                env.call_cljrs_fn_owned(cljx_fn.get(), args)
             }
         } else {
             crate::env::apply::apply_value(f, args, &mut env)

@@ -55,7 +55,7 @@ Current capabilities:
   `.cljc` runs on clojurust, JVM Clojure and [ClojureWasm](https://github.com/BuddhiLW/ClojureWasm);
   [AutoPDF's Clojure client](https://github.com/BuddhiLW/AutoPDF/tree/main/clients/clojure)
   drives the unmodified Go `autopdf` CLI and renders the same PDF on all three
-- **Standard library** — clojure.string, clojure.set, clojure.test, clojure.walk, clojure.edn, clojure.zip, clojure.data, clojure.template, clojure.java.shell
+- **Standard library** — clojure.string, clojure.set, clojure.test, clojure.walk, clojure.edn, clojure.zip, clojure.data, clojure.math, clojure.template, clojure.java.shell
 - **IR acceleration** — hot function arities are lowered to IR on a background worker and dispatched from an IR cache
 
 Tooling:
@@ -156,7 +156,7 @@ workspace.
 
 | Crate | Description | Status |
 |-------|-------------|--------|
-| [`cljrs`](crates/cljrs) | `cljrs` CLI: `run`, `repl`, `eval`, `test`, `compile`, `ir` (`build`/`dump`/`viz`), `deps`, `lsp`, `nrepl`, `build-native` (clap-based) | functional |
+| [`cljrs`](crates/cljrs) | `cljrs` CLI: `run`, `repl`, `eval`, `test`, `compile`, `ir` (`build`/`dump`/`viz`), `deps`, `lsp`, `nrepl`, `build-native`, `trust`/`untrust` (clap-based) | functional |
 
 Each crate has its own `README.md` with purpose, status, file layout, and public API.
 

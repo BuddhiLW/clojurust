@@ -31,6 +31,11 @@ environment's address.
 
 ---
 
+The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
+and `swap-vals!`; the atom operations return the committed old and new values.
+
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions; the type of a `reify` form counts for `extends?` but not for `extenders`, as in Clojure.
+
 ## File layout
 
 ```
@@ -48,6 +53,8 @@ src/
     error.rs            — EvalError / EvalResult and conversion helpers
     apply.rs            — apply_value: callee dispatch (fns, keywords, maps, sets,
                           vars, protocols, multimethods) and async dispatch
+    apply_seq.rs        — `(apply f … tail)` for every tier, realizing only as
+                          much of `tail` as choosing an arity needs
     callback.rs         — thread-local eval context for Rust→Clojure callbacks
     dynamics.rs         — dynamic var binding frames (binding, with-bindings*)
     gas.rs              — cooperative execution-credit metering
@@ -66,13 +73,16 @@ src/
     mod.rs              — module declarations; re-exports special::* and util::*
     builtins.rs         — the native fn registry (register_all) and BUILTIN_DOCS
     special.rs          — special-form stub vars and shared dispatch helpers
+    chunk.rs            — chunked seqs: vector and integer-range chunks, chunk builtins
     form.rs             — reader-conditional resolution; form → value conversion
     util.rs             — shared argument-coercion and error helpers
     transients.rs       — transient collection builtins
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
-    records.rs          — make-record-instance (the defrecord constructor) and record?
+    records.rs          — make-record-instance (the defrecord constructor), record?, and
+                          `is_map(&Value)`, the map? rule every tier shares
+    predicates.rs       — type predicates over the native representation (bytes?)
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -91,7 +101,8 @@ src/
                           call head against the evaluating frames, macroexpand_all /
                           macroexpand_all_in against the form's own lexical scope (a local
                           shadows a macro); binding_names lists what a pattern binds
-    reify.rs            : `deftype* T :reify`, captured locals become fields of each reify instance
+    method_impl.rs      — inline deftype / defrecord / reify method impls, one arity per body
+    reify.rs            — `(deftype* Name :reify …)`: an instance that carries its own methods
     syntax_quote.rs     — syntax-quote (backtick) expansion
     virtualize.rs       — let-chain virtualization: assoc/conj chains → transients
     versioned.rs        — (non-WASM) tree-walker entry point for versioned resolution
@@ -103,6 +114,7 @@ src/
     ir_cache.rs         — IrCache: per-runtime cache of lowered IR keyed by arity ID
     lower.rs            — orchestrates the pure-Rust cljrs_ir::lower pipeline
     lower_worker.rs     — background IR-lowering worker thread ("cljrs-ir-lower")
+    sync.rs             — observable/pausable worker state: idle tracking, phase checkpoints (#510)
     defn_registry.rs    — cross-defn IR registry and invalidation edges
     jit_state.rs        — JitState: per-runtime JIT counters, native-fn table, epochs, OSR slots
     tiers.rs            — Tiers: one runtime's IrCache + JitState, and the index of live ones
@@ -123,6 +135,37 @@ tests/
                                      seqable?/record? as a table, against Clojure's
                                      answers, over record, deftype, reify and the
                                      built-in kinds
+  bigdecimal_hash.rs               — `1M`/`1.0M`: equal decimals hash equally; map/set
+                                     lookup, assoc, dissoc before and after growth (#512)
+  shared_dag_hash.rs               — shared collections as map, set, and memoize keys,
+                                     plus deduplication, hash laws, and lazy mutation (#531)
+  value_laws.rs                    — deterministic and generated value equality, hashing,
+                                     collection updates and sorted comparison laws (#519)
+  closure_body_sharing.rs          — re-evaluating a `fn` literal shares its body
+                                     `Arc` across instances while captures, arity ids
+                                     and `::kw` param resolution stay per instance, and
+                                     the body is GC-charged once per site (#537)
+  lazy_thrown_identity.rs          — an `ex-info` thrown while a lazy seq or
+                                     delay realizes is caught as the original
+                                     value (`ex-message` / `ex-data` exact) through
+                                     reduce, into+xform, doall, seq, deref, in
+                                     TreeWalk and Tiered; a cached failure
+                                     re-throws the identical value
+  lazy_head_retention_probe.rs     — `#[ignore]`d diagnostic: forces GC while consuming
+                                     a lazy seq and prints live object counts per
+                                     consumer (`PROBE_CASE=reduce|loop|fn|recur|retained`,
+                                     run with `--ignored --nocapture`) (#537)
+  call_frame_liveness.rs           — asserting form of that probe: `reduce` (2/3-arg,
+                                     alias, heap accumulator), fn `recur` and a final
+                                     `loop` keep live counts flat; globals, later uses,
+                                     captures, `finally` and non-final loops still retain
+                                     the head; reduce/recur edge cases (TreeWalk and
+                                     TieredNoJit) (#538)
+  callback_result_retention.rs     — `sort-by` keys built by a keyfn survive a comparator
+                                     that collects (callback results are re-rooted in
+                                     the native caller's allocation frame)
+  into_transducer_gc.rs            — `(into to xform from)` survives collection between
+                                     reducing steps over a lazy input (#420)
   no_gc_eval.rs                    — (no-gc) arithmetic, def provenance, region stack
   mutator_state.rs                 — virtual threads Phase 0: MutatorState save/restore
                                      between two live evaluations on one thread keeps
@@ -137,6 +180,9 @@ tests/
                                      decides against `:default`; deftype field
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
+  sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
+                                     incomparable keys error on build and update,
+                                     the old collection survives (issue #514)
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
@@ -166,13 +212,30 @@ tests/
                                      pins refused in either half of the name
                                      (`mylib/render@sha` and an alias pointing
                                      at the namespace `mylib@sha`)
-  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, shared_atom.rs,
+  named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, reduce_kv.rs, shared_atom.rs,
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
+  core_557.rs                     — core semantics regression tests
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
+  history/mod.rs                   — execution-history differential harness and
+                                     its deterministic matrix (issue #510):
+                                     histories of define / capture / promote /
+                                     rebind / pause-worker / observe steps,
+                                     replayed under several tier configs and
+                                     checked against explicit expectations and
+                                     each other
+  tier_histories.rs                — the matrix under tree-walk, background IR
+                                     and the default tiered path
+  tier_histories_eager.rs          — the matrix under forced eager lowering
+                                     (process-wide switch, own binary); the
+                                     native-JIT run is
+                                     cljrs-compiler/tests/tier_histories_jit.rs
+  loop_binding_scope.rs            — `loop` initializers see earlier loop-locals
+                                     and `recur` rebinds in parallel, in the
+                                     tree-walker and the IR tier (issue #477)
   deftype_mutable_tiered.rs        — deftype mutable-field writes under forced
                                      eager IR lowering: the lowerer must decline
                                      a `set!` on a local (own binary — it flips
@@ -359,6 +422,13 @@ pub fn ir_cache(&self) -> &Arc<tiered::ir_cache::IrCache>;
 /// `on_fn_defined` eagerly lowers only for a tiered runtime with IR live.
 pub fn eval(&self, form: &Form, env: &mut Env) -> EvalResult;
 pub fn call_cljrs_fn(&self, f: &CljxFn, args: &[Value], env: &mut Env) -> EvalResult;
+/// Same dispatch, taking the argument vector: the callee becomes its only
+/// owner, so a parameter its body stops using (a lazy-seq head replaced by
+/// `recur`) is collectable. Only the tree walker takes ownership; compiled
+/// tiers borrow it while it is rooted. `Env::call_cljrs_fn_owned` forwards here.
+pub fn call_cljrs_fn_owned(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
+/// Enter the variadic arity with `(fixed…, rest)`; `rest` is bound unrealized.
+pub fn call_cljrs_fn_packed(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
 pub fn on_fn_defined(&self, f: &CljxFn, env: &mut Env);
 
 /// The namespace a qualified symbol's `ns` part names: a `:require … :as`
@@ -381,6 +451,10 @@ pub fn resolve_ns_part_in(&self, current_ns: &str, ns_part: &str) -> Arc<str>;
 /// names an earlier `refer-clojure` left out.
 pub fn refer_all(&self, dst_ns: &str, src_ns: &str);
 pub fn refer_named(&self, dst_ns: &str, src_ns: &str, names: &[Arc<str>]);
+
+/// `use`: refer `src_ns`'s publics, narrowed by `filter`. A name `dst_ns`
+/// interns is left alone; a missing or private name in `:only` is an error.
+pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String>;
 
 /// The automatic `clojure.core` refer every namespace starts with, narrowed
 /// by `dst_ns`'s `ReferClojureFilter`.  This — not `refer_all` — is what
@@ -408,6 +482,8 @@ pub fn set_refer_clojure_filter(
 /// the automatic core refer.  The IR lowerer must not inline these as core
 /// builtins — see `tiered::lower::core_shadows_for` and issue #337.
 pub fn core_shadowed_names(&self, ns_name: &str) -> HashSet<Arc<str>>;
+/// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)>;
 ```
 
 `:exclude` stays permissive where `:only`/`:rename` are validated: it is
@@ -437,10 +513,15 @@ installed by `cljrs-tx`.
 - `eval_error_to_thunk_error(error: EvalError) -> ValueError` — the error a
   `Thunk::force` implementation returns: `EvalError::Cancelled` stays
   `ValueError::Cancelled` (so lazy cells leave the thunk pending instead of
-  caching it); every other error becomes `ValueError::Other(message)`.
+  caching it); `EvalError::Thrown(v)` stays `ValueError::Thrown(v)` (so the
+  lazy cell caches and re-throws the original exception, keeping `ex-message`
+  / `ex-data`); every other error becomes `ValueError::Other(message)`.
+  Compiled-code thunks (`rt_lazy_seq` in `cljrs-compiler`) keep `Thrown` the
+  same way.
 - `realize_error_to_eval_error(error: ValueError) -> EvalError` — a
   `LazySeq::try_realize` / `Delay::force` error as an `EvalError::Runtime`,
-  keeping `ValueError::Cancelled` as the uncatchable `EvalError::Cancelled`.
+  keeping `ValueError::Cancelled` as the uncatchable `EvalError::Cancelled`
+  and `ValueError::Thrown(v)` as `EvalError::Thrown(v)`.
 - `value_error_to_eval_error(err: ValueError) -> EvalError` — surface a builtin's
   `ValueError` as a *catchable* `EvalError::Thrown(Value::Error(..))`, preserving
   the original variant and its plain message (no `runtime error:` prefix) so
@@ -475,6 +556,13 @@ the evaluator. `EvalError::GasExhausted` is the dedicated caller-facing error.
 Fiber cancellation is the separate, equally uncatchable `EvalError::Cancelled`.
 Exhaustion state is scoped per guard, so an exhausted inner evaluation cannot
 poison a healthy outer evaluation after the inner guard drops.
+
+On targets that support unwinding, `with_native_work(operation)` meters native
+traversals in `hash`, `=`, and `compare`, including optimized equality. It
+charges one credit for each visit to a value or collection slot. It charges in
+batches of 64 visits and charges any remaining visits at completion.
+Primitive array hashes release the array lock before they propagate exhaustion.
+On `panic=abort` targets, these operations have an interrupt checkpoint at completion.
 
 The same checkpoints observe interrupt flags. `InterruptFlag` is an
 `AtomicBool` paired with its own wake `Event` (`InterruptFlag::new(set: bool)`,
@@ -656,6 +744,30 @@ namespaces) **and** the values in `GlobalEnv::version_cache`, so versioned
 values that exist only in the cache (native HEAD fallbacks) survive
 collection.
 
+### `apply_seq` submodule
+
+`apply_to_seq(callee, args, env) -> EvalResult` is `(apply callee a b tail)`,
+with `args` = `[a, b, tail]`. The tree walker, the IR interpreter, first-class
+`apply` and compiled code (`callback::invoke_apply`) all use it. `tail` may be
+infinite:
+
+| Callee | Elements realized (prefix included) |
+|---|---|
+| Clojure fn or closure, any tier | at most `n + 1`, where `n` is the larger of the variadic arity's required count and the widest fixed arity; the variadic arity receives the seq itself as its rest parameter |
+| Keyword, map, set, vector | at most 3 (more than 2 is an arity error) |
+| Native fn with `Arity::Fixed(n)` | at most `n + 1` |
+| `clojure.core/concat` with a lazy `tail` | 3, then as the result is consumed |
+| `clojure.core` `=`, `==`, `<`, `>`, `<=`, `>=` with a lazy `tail` | up to the first adjacent pair that fails |
+| Protocol fn | 1 for dispatch, then as for the implementation |
+| Multimethod | as for the dispatch fn and then the method |
+| Other variadic natives, and variadic `^:async` fns | all (they take a flat argument slice) |
+
+A variadic arity is entered with **packed** arguments `(fixed…, rest)`, through
+`GlobalEnv::call_cljrs_fn_packed` (and `tiered::apply::call_cljrs_fn_packed`,
+`interp::apply::call_cljrs_fn_packed`, `env::depth::call_cljrs_fn_packed`), or
+`NativeFn::shape` for a compiled closure. `recur` into a variadic arity supplies
+the same shape, so it does not realize the rest seq either.
+
 ### `apply` submodule
 
 `apply_value` applies an evaluated callee to evaluated args (functions,
@@ -706,7 +818,9 @@ Thread-local eval context for Rust→Clojure callbacks (`invoke`, `with_eval_con
 - `install_eval_context(globals, ns)` — push a previously captured context (spawned threads)
 - `install_eval_context_guard(globals, ns) -> EvalContextGuard` — like `install_eval_context`, but pops on drop (including unwind); used by the JIT-native dispatch seam
 - `current_is_async() -> bool` — whether the innermost context is inside an `^:async` body
-- `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body
+- `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body. The result (or thrown value) is re-rooted in the caller's allocation frame (`cljrs_gc::retain_in_alloc_frame`), so native code may buffer results in Rust storage across later callbacks and collections (e.g. `sort-by` keys)
+- `invoke_apply(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — `invoke` for `apply`: the last of `args` is the seq of remaining arguments (see `apply_seq`)
+- `invoke_owned(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — like `invoke`, but the call runs in its own allocation frame and nothing it allocated stays rooted afterwards; the caller must store the result in rooted storage before its next GC-capable operation. Used by `reduce`'s fold so per-step accumulators are not pinned until the fold returns
 - `with_eval_context(f)` — run a closure with a temporary `Env` built from the innermost context
 - `eval_error_to_value_error(error: EvalError) -> ValueError` — preserve thrown values and resource errors; confirm memory faults for compiled entry points
 
@@ -722,6 +836,13 @@ vector past 32 elements, with host `archery` 1.2.2 against plugin `archery`
 the collections on one side of the boundary. It is not a promise of a stable
 Rust ABI across arbitrary dependency versions: it removes the need for one here.
 
+### Isolate factory
+
+`IsolateFactory = Arc<dyn Fn() -> Result<Arc<GlobalEnv>, String> + Send + Sync>` builds the runtime of a new isolate.  A `GlobalEnv` holds heap pointers and never crosses threads, so an isolate spawned from Clojure (`spawn-isolate` in `cljrs-async`) gets a runtime of its own; the factory runs on the new isolate's thread, inside its `LocalSet`, and returns a fully initialised environment.
+
+- `GlobalEnv::set_isolate_factory(&self, factory: IsolateFactory)` — install it (the `cljrs` CLI does); replaces any earlier factory
+- `GlobalEnv::isolate_factory(&self) -> Option<IsolateFactory>` — `None` means this runtime may not spawn isolates, which keeps a sandboxed guest on one metered isolate
+
 ### `async_hook` submodule
 
 The optional async-runtime seam (`AsyncRuntime` trait, installed by `cljrs-async`).  `^:async` bodies are never compiled to state machines: on native targets each call runs its body on a fiber, and on wasm32 through `eval_async` (virtual-threads plan Phase 5; TODO.md Phase H is closed).
@@ -734,6 +855,11 @@ The `clojure.core`-equivalent runtime implemented in Rust, registered into a
 name → fn dispatch table by `builtins::register_all(&globals, ns)`.
 `BOOTSTRAP_SOURCE` (`bootstrap.cljrs`) and `CLOJURE_TEST_SOURCE`
 (`clojure_test.cljrs`) are the embedded Clojure sources evaluated on top of it.
+
+`builtins::register_clojure_test_natives(globals: &Arc<GlobalEnv>)` interns
+`clojure.test/-catch-matches?`, which applies `interp::special::catch_type_matches`
+for `thrown?` and `thrown-with-msg?`.  Call it before evaluating either embedded
+`clojure.test` source (the builder and `cljrs-stdlib` both do).
 
 ```rust
 pub const EXPERIMENTAL_NS: &str;                                  // "cljrs.core.experimental"
@@ -1087,6 +1213,25 @@ after the body returns.
 On wasm32, the hook retains LocalSet tasks and the async waiting rules.
 Without an installed async runtime, `future-call` returns an error.
 
+### Chunked seqs (`builtins::chunk`)
+
+`(seq v)` on a vector and integer `range` produce seqs chunked in runs of
+`CHUNK_SIZE` (32), built one chunk at a time. `map` (one collection), `filter`,
+`remove`, `keep`, `map-indexed`, `keep-indexed`, `concat`, `mapcat` (one
+collection) and `for` preserve chunks, so their functions run a chunk ahead of
+the consumer, as on the JVM. `(range)` and lists are not chunked.
+
+```rust
+pub const CHUNK_SIZE: usize;
+pub fn vector_seq(vector: &GcPtr<PersistentVector>) -> Value; // nil when empty
+```
+
+`clojure.core` has `chunked-seq?`, `chunk-first`, `chunk-rest`, `chunk-next`,
+`chunk-cons`, `chunk-buffer`, `chunk-append` and `chunk`. A chunk is a vector;
+a chunk buffer is a transient vector. The seq itself is a
+`Value::ChunkedCons` over a shared array, which the native steps behind `map`,
+`filter` and `keep` read and write directly.
+
 ## Module `interp`
 
 Self-contained tree-walking interpreter for Clojure.
@@ -1135,14 +1280,35 @@ and user-defined `CljxFn` application with the recur trampoline.  `site` is the
 whole call `Form` when it is a stable AST node; a macro call's expansion is
 memoized on it (`cljrs_reader::ExpansionCache`), keyed by macro identity and
 current namespace, so re-evaluating the site does not re-run the macro.
+While a macro function runs, `*ns*` is the namespace of the code being
+expanded, not that of whoever called the enclosing function, so `resolve` in a
+macro sees the aliases and refers of the call site.
 
 ### `eval_body(forms, env) -> EvalResult`
 
 Evaluate a sequence of forms, returning the value of the last one.
 
+### `call_cljrs_fn(f, args, env)` / `call_cljrs_fn_owned(f, args: Vec<Value>, env)`
+
+Tree-walk a function call with the recur trampoline. The owned form takes the
+argument vector; once parameters are bound (under GC) it overwrites the vector's
+slots with `nil`, because the environment now owns them, so a consumed
+lazy-sequence head replaced by `recur` is collectable (#538). The borrowed form
+copies the caller's slice. A variadic `recur` keeps its replacement values rooted
+while the rest collection is spread. When the body's final form is a direct
+`(loop [...] ...)`/`loop*`, the parameters it shadows with simple binding names are
+set to `nil` in the parameter frame once its initializers have run
+(`special::eval_fn_tail`): they are hidden for the rest of the call. Loops under
+`if`/`let`/`try`/macros, destructured loop bindings, and parameters a closure
+captured keep their references.
+
 ### `eval_loop(args, env) -> EvalResult`
 
-Evaluate a `loop*` form.  Each iteration is scoped in its own allocation frame
+Evaluate a `loop*` form.  Initial entry binds like `let`: each initializer is
+evaluated with the patterns before it already bound (in a temporary frame), so
+`(let [a 40] (loop [a 2 b (inc a)] …))` binds `b` to `3`.  `recur` evaluates
+all its arguments against the current iteration, then rebinds every pattern
+together in the next iteration's frame.  Each iteration is scoped in its own allocation frame
 so intermediate allocations are freed per iteration: under GC a
 `cljrs_gc::push_alloc_frame()` that drops at the end of the iteration; under
 `no-gc` a `ScratchGuard` popped before the tail expression (recur args or return
@@ -1249,7 +1415,13 @@ evaluation* must allocate in the static arena, because the container being built
 ```rust
 pub fn bind_fn_params(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
 pub fn bind_fn_params_positional(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
+/// `bind_fn_params` for `args` already shaped `(fixed…, rest)` when `packed`.
+pub fn bind_fn_params_packed(arity: &CljxFnArity, args: &[Value], packed: bool, env: &mut Env) -> EvalResult<()>;
 ```
+
+Sequential destructuring of a seq (`Cons`, chunked or lazy) takes only the
+positions the pattern names, and `&` binds the seq that remains, so it works on
+infinite input.
 
 Both bind an arity's positional params and its rest list into the current frame.
 `bind_fn_params` additionally expands the arity's destructuring patterns, and is
@@ -1267,6 +1439,14 @@ and propagates lazy thunk errors, including rejected carrier waits on parked fib
 Non-seqable values return an empty vector. Destructuring and sequence consumers
 propagate these errors to their evaluator.
 
+`builtins::builtins::numeric_as_f64(&Value) -> ValueResult<f64>` converts any
+number to a double, and is an error for every other value. `clojure.math` in
+`cljrs-stdlib` reads its arguments with it.
+
+`builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
+strict form `apply` uses in every tier: it walks strings, arrays and records
+too, and rejects non-seqable values.
+
 ### Value-level intercepted natives
 
 There is exactly one implementation of each intercepted native, and it takes
@@ -1278,9 +1458,10 @@ behaviour both dispatch paths gain:
 | Function | Operation |
 |---|---|
 | `eval_apply(args, env)` | `apply` — spread the last argument |
-| `eval_atom(args, env)` | `atom` — with `:meta` / `:validator` options |
-| `eval_reset_bang(args, env)` | `reset!` — validator, watches, shared atoms |
+| `eval_atom(args, env)` | `atom` — create an atom, honoring `:meta` / `:validator` options (also used by `apply_value` when `atom` is called as a value with options) |
+| `eval_reset_bang(args, env)` | `reset!` — validate, store, fire watches |
 | `eval_swap_bang(args, env)` | `swap!` — apply f to atom, store result |
+| `eval_compare_and_set_bang(args, env)` | `compare-and-set!` — validate the candidate, CAS against the snapshot *identical* to `expected` (equal-but-distinct values do not match), fire watches only on success. `apply_value` routes `reset!` / `swap!` / `compare-and-set!` native calls here so no dispatch path bypasses the validator/watch contract |
 | `eval_volatile(args)` | `volatile!` — create a new volatile |
 | `eval_vreset_bang(args)` | `vreset!` — reset volatile value |
 | `eval_vswap_bang(args, env)` | `vswap!` — apply f to volatile value, store result |
@@ -1314,6 +1495,15 @@ from a zero-arg callable; the above `make_delay_from_fn` is the analogous
 helper for `Delay`.
 
 ### `special.rs` notes
+
+`eval_special_at_site(site, head, args, env)` is the crate-private dispatch
+used by the tree-walker when an immutable source form is available. Function
+literals prepare their desugared bodies once in the source site's cache;
+instances share those `Arc<[Form]>` bodies while retaining fresh captures and
+arity ids. Only the first instance from a site is GC-charged for the shared
+body (`CljxFnArity::charge_body`). Parameter auto-keywords are still resolved per evaluation. The
+public `eval_special` and synthesized `defn`/`letfn` paths keep the uncached
+fallback, and temporary reader-conditional expansions do not populate a site.
 
 `parse_arity` peels primitive type hints (`^long x`, `^doubles a`) off params
 into `CljxFnArity::param_hints`; `let*`/`loop*` binding hints are stripped via
@@ -1366,13 +1556,12 @@ two of the seven primitives actually do:
 
 | primitive | kind | why it is irreducible |
 |---|---|---|
-| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag. `(deftype* T :reify impls...)` is the `reify` form (`interp/reify.rs`): the call-site locals the bodies name become fields of a fresh `DatatypeKind::Reify` instance, which it returns, so each evaluation's instance keeps its own captures |
+| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag. With `:reify` in place of the fields, returns an instance that carries its own methods |
 | `protocol*` | special form | mints a `Protocol` in the CURRENT namespace — `Protocol.ns` qualifies the method symbol that extend-via-metadata dispatch looks up |
 | `protocol-fn` | builtin fn | the dispatch `ProtocolFn` for one method, arity read back out of the protocol's own spec |
 | `extend` | builtin fn | writes `{method → fn}` into `Protocol.impls` under a type tag; Clojure's own signature |
 | `extenders` | builtin fn | reads `Protocol.impls` back out as a sorted list of type-tag symbols, `nil` when nothing extends it |
 | `make-type-instance`, `make-type-instance-mut` | builtin fns | construct a `deftype` `TypeInstance` (the latter with interior-mutable cells) |
-| `make-reify-instance` | builtin fn | the same shape, recording `DatatypeKind::Reify`; the `reify` macro no longer calls it (`deftype* :reify` builds the instance) |
 | `multi-fn` | builtin fn | mints a `MultiFn` with an optional default dispatch value |
 | `add-method` | builtin fn | writes one entry into `MultiFn.methods`, keyed exactly as `remove-method` reads it |
 
@@ -1458,6 +1647,52 @@ unaliased part is still taken literally, so an unknown namespace reports the
 symbol the way the user wrote it. `set!` was the last site reading the part
 verbatim; `tests/set_bang_alias.rs` pins it.
 
+An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method
+name does not bind itself in its own body, so a method that calls its own name
+dispatches through the protocol, as the impls written by `extend-type` and
+`extend-protocol` do. A method name repeated in one form adds an arity to the
+same impl fn (`MethodImpl`); two bodies with the same arity are an error. The
+fn carries the method name as its `CljxFn::label`, so an arity error still
+names the method.
+
+A `:pre`/`:post` map in an impl is expanded before the field scope wraps the
+body, so the conditions are checked and can read the fields.
+
+A param shadows a field of the same name wherever its binding form binds that
+name (`method_impl::binds`), so `[_ {:keys [x]}]` hides the field `x`. When a
+later param reuses the name of the instance param, as in `[_ _]`, the instance
+param gets a hidden name, and the fields still read from it.
+
+### `use`
+
+`(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
+`interp::special::parse_use_spec_form(form) -> Result<Vec<RequireSpec>, String>`
+(lib symbols, `[lib :only … :exclude … :rename {…} :as …]`, prefix lists; the
+`:reload`/`:reload-all`/`:verbose` flags are ignored) and load it with the
+ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
+`use` is a function, not a special form, so a user `use` shadows it; the
+transaction policy denies it, as it does `require`.
+
+### Constructor syntax (`new`, `Name.`)
+
+`deftype*` records each type's kind and constructor fields in `GlobalEnv`
+(`register_type_fields(tag, DatatypeKind, TypeFields)` / `type_fields(tag)`,
+where `TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). The
+`defrecord` macro marks its form with `:record` after the field vector; without
+the marker the type is a `deftype`. `new` (`builtins/new.rs`) builds the
+instance from them, so it does not go through the user-visible `->Name` var, and
+`(record? (Name. 1))` agrees with `(record? (->Name 1))`; a wrong field count is
+an `ArityError`.
+
+`interp::macros::rewrite_constructor(head, args, env)` is the single rewrite
+every tier uses: `(Name. args…)` →
+`(clojure.core/new Name args…)` unless `Name.` is a local or var, and a
+class-style `my.ns.Name` → `my.ns/Name`. `eval_call` and the async evaluator
+call it directly; IR and AOT reach it through macroexpansion (so the nREPL
+macroexpand ops show the `new` form too).
+Ahead of evaluation, a local named `Name.` is found in the same lexical scope
+that decides whether a local shadows a macro; see `macroexpand_all_in`.
+
 ---
 
 ## Module `tiered`
@@ -1540,17 +1775,30 @@ pub mod lower {
     /// call-position core check (issue #337).  Reads the namespace tables, so
     /// it must be sampled on the mutator thread — `lower_arity` does it for
     /// its callers, and `tiered::apply` does it before enqueueing a background
-    /// lowering request.
+    /// lowering request.  Also snapshots `ns`'s aliases, which lowering
+    /// resolves to real namespaces (issue #557).
     pub fn core_shadows_for(globals: &GlobalEnv, ns: &str) -> CoreShadows;
 }
 
 /// Cross-defn IR registry (in submodule `defn_registry`, Phase 10.5):
 /// `globals_id` is `GlobalEnv::id` — a counter value, so a dropped runtime
-/// never leaks its registrations to the next one built.
+/// never leaks its registrations to the next one built.  The tables are
+/// process-global but runtime-owned (#508): `Tiers`' `Drop` calls
+/// retire_runtime and `Tiers::sweep` calls retire_arities, so neither a dead
+/// runtime nor an evicted arity keeps its IR alive through the registry.
 pub mod defn_registry {
-    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<(usize, bool, Arc<IrFunction>)>);
+    /// (arity_id, param_count, is_variadic, ir)
+    pub type ArityRegistration = (u64, usize, bool, Arc<IrFunction>);
+    pub fn register_defn(globals_id: u64, ns, name, arities: Vec<ArityRegistration>);
+    /// Per-(ns, name) generation, bumped by on_redefined.  Sample it *before*
+    /// checking that a fn is its var's current binding (#505).
+    pub fn binding_generation(ns, name) -> u64;
+    /// register_defn only if `generation` is still current; the background
+    /// worker uses this so a retained old fn (var since rebound) is never
+    /// published as the current binding's implementation.
+    pub fn register_defn_if_current(globals_id, ns, name, generation: u64, arities) -> bool;
     pub fn externals_for(globals_id: u64, referenced) -> Vec<ExternalDefn>;
-    pub fn record_dependents(arity_id, used);
+    pub fn record_dependents(globals_id, arity_id, used);
     /// Phase 10.7: externals_for + record_dependents in one step, atomic with
     /// respect to on_redefined (holds the registry lock across the edge write).
     /// The background worker must use this — see lower_worker.rs.
@@ -1560,6 +1808,10 @@ pub mod defn_registry {
     pub fn relower_marked(arity_id) -> bool;     // peek without consuming (dispatch)
     pub fn take_relower(arity_id) -> bool;       // consume (lowering worker only)
     pub fn install_invalidation_hook();          // idempotent; var-rebind hook
+    /// Drop a dead runtime's registrations, dependent edges and relower marks.
+    pub fn retire_runtime(globals_id);
+    /// Drop registrations containing evicted arities + their outgoing edges.
+    pub fn retire_arities(globals_id, arity_ids: &[u64]);
 }
 ```
 
@@ -1599,6 +1851,17 @@ pub mod defn_registry {
    uncaught native `(throw …)` and re-raises it as `EvalError::Thrown` (same in
    `try_osr_enter` for OSR entries)
 
+With GC enabled, the IR cache computes register retirement lists once per
+snapshot. Call setup roots arguments until the register file takes ownership
+and preserves named bindings for implicit `LoadLocal` reads. The interpreter
+clears registers at last use and on the chosen control-flow edge. Loop header
+phis stay rooted through the OSR transfer attempt.
+
+Owned `TieredNoJit` calls also hand off dead operands before generic calls through
+`apply_value` and specialized `reduce`. This releases obsolete shadow roots and
+allocation roots while the callee is running. Borrowed and OSR-capable calls keep
+their allocation-root contracts.
+
 ### Background lowering & cold-IR eviction (Phase 10.7)
 
 The default tiering pipeline is count-driven end to end:
@@ -1636,6 +1899,36 @@ Tier 1 IR ──(jit_threshold, 1000 calls; counter restarts at IR publish)─�
   escape hatch for the known limitation that a long-running loop entered at
   Tier 0 cannot tier up mid-call, since the tree-walker has no OSR).
 
+### Worker synchronization (`sync`, issue #510)
+
+Process-wide, observable state for the background lowering and JIT compile
+workers, so tests can order events against them without sleeping.
+
+```rust
+pub enum Phase { Dequeued, Lowered, Published }   // lowering-worker checkpoints
+pub enum Worker { Lower, Jit }
+pub struct SyncTimeout { waiting_for, last_phase, pending_lower, pending_jit } // Display + Error
+
+pub fn note_enqueued(Worker);        // count a request before handing it over
+pub fn note_finished(Worker);        // ... and when it is done (or refused)
+pub fn pending(Worker) -> usize;     // accepted and not yet finished
+pub fn checkpoint(Phase, name: Option<&str>); // worker side; parks if the phase is armed
+pub fn note_invalidated();           // a rebind dropped dependent IR
+pub fn invalidations() -> u64;
+
+pub fn pause_at(Phase);              // the next request to reach Phase parks
+pub fn release();                    // disarm and unpark
+pub fn wait_paused(Phase, Duration) -> Result<(), SyncTimeout>;
+pub fn wait_idle(Duration) -> Result<(), SyncTimeout>; // nothing queued or running
+```
+
+`Lowered` is reached once per arity after its externals are snapshotted and
+before its IR is stored; `Published` after the rebind re-check succeeded and
+before the defn is registered for cross-defn optimization.  The JIT backend in
+`cljrs-compiler` counts its compile requests through `note_enqueued` /
+`note_finished`.  With no pause armed the cost is one uncontended mutex
+acquisition per request per phase.
+
 ### Per-runtime tier state (`tiers`)
 
 `Tiers` is the Tier-1 + Tier-2 state of one runtime, owned by its `GlobalEnv`
@@ -1650,7 +1943,10 @@ impl Tiers {
     pub fn jit(&self) -> &JitState;                // Tier-2 counters + native code
     pub fn handle(&self) -> Weak<Tiers>;           // for a background worker's request
     pub fn sweep(&self, now, ttl_secs) -> Vec<u64>;// TTL evict IR + drop its JIT bookkeeping
+                                                   // and its defn_registry registrations
 }
+
+impl Drop for Tiers { /* defn_registry::retire_runtime(globals_id) */ }
 
 pub fn live() -> Vec<Arc<Tiers>>;                  // every live runtime's tier state
 pub fn sweep_idle(now, ttl_secs) -> Vec<u64>;      // STW reclaim hook: sweep them all
@@ -1740,8 +2036,14 @@ pub fn deopt_limit() -> u32;                                 // CLJRS_JIT_DEOPT_
 pub fn push_jit_frame(epoch) -> JitFrameGuard;   // mark a native frame live for its call
 pub fn current_jit_epoch() -> Option<u64>;       // innermost native frame's epoch (closure-escape pinning)
 pub fn live_epochs() -> HashSet<u64>;            // epochs with a live frame (call at STW only)
-pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;
+pub use cljrs_ir::MAX_NATIVE_ARITY;              // 64
+pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;  // panics above MAX_NATIVE_ARITY
 ```
+
+`dispatch_jit_call` is the only entry into compiled code by argument count
+(direct calls, OSR entries, compiled closures).  `record_call` never enqueues
+a function whose `max_dispatch_arity()` exceeds `MAX_NATIVE_ARITY`, so it
+stays at Tier 1.
 
 Frame tracking is per *thread*, not per runtime: one thread can hold native
 frames from several runtimes, and reclamation asks whether any thread is
@@ -1810,8 +2112,10 @@ when called through the normal function-call path — the real logic needs the
 environment.  `ir_interp.rs` must handle **every** one of them, and it does so
 by reading the same enumeration the tree-walker reads: `is_sentinel` forwards to
 `interp::apply::is_form_intercepted`, and `dispatch_sentinel_by_name` forwards to
-`interp::apply::dispatch_intercepted`.  Nothing is listed twice, so nothing can
-drift; before that, the IR interpreter's private list was 20 names short and
+`interp::apply::dispatch_intercepted`.  `apply` is the one exception: it goes to
+`env::apply::apply_value`, which runs it from evaluated arguments, so the call
+can release the head of a lazy argument seq.  Nothing is listed twice, so nothing
+can drift; before that, the IR interpreter's private list was 20 names short and
 `(resolve 'map)` inside a function threw once the function got hot.
 
 | Operation | How handled in IR |

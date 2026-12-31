@@ -10,11 +10,10 @@
 //! actual manipulation happens in these bridge functions.
 
 use cljrs_gc::GcPtr;
+use cljrs_runtime::builtins::chunk;
 use cljrs_value::keyword::Keyword;
 use cljrs_value::value::{MapValue, PrintValue, SetValue};
-use cljrs_value::{
-    CljxCons, PersistentHashSet, PersistentList, PersistentVector, Symbol, TypeInstance, Value,
-};
+use cljrs_value::{CljxCons, PersistentHashSet, PersistentList, PersistentVector, Symbol, Value};
 
 use std::sync::{Arc, OnceLock};
 
@@ -172,9 +171,12 @@ fn box_invoke_result(v: Value) -> *const Value {
         Value::Nil => intern_nil(),
         Value::Bool(b) => intern_bool(*b),
         Value::Long(n) => intern_long(*n),
-        Value::Vector(_) | Value::Set(_) | Value::List(_) | Value::Map(_) | Value::Cons(_) => {
-            box_coll_val(v)
-        }
+        Value::Vector(_)
+        | Value::Set(_)
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_) => box_coll_val(v),
         _ => box_val(v),
     }
 }
@@ -194,6 +196,97 @@ fn intern_long(n: i64) -> *const Value {
     } else {
         box_val(Value::Long(n))
     }
+}
+
+// ── Allocation frames ───────────────────────────────────────────────────────
+//
+// Compiled code has no stack maps: a heap value it holds stays alive because
+// every allocation is recorded on the allocation-root stack.  Something has to
+// trim that stack or nothing allocated under a long-lived compiled frame is
+// ever collectable.  These bridges do it at the two points where the set of
+// live values is known exactly: a direct call returning, where only the result
+// survives, and a loop back-edge, where only the `recur` arguments (and values
+// from before the loop, which lie below the loop's mark) survive.
+
+/// Release the allocations made since `mark`, keeping the values in `slots`
+/// alive.  A slot may be rewritten to point at a fresh copy of its value.
+fn release_keeping(mark: u64, slots: &mut [*const Value]) {
+    let kept = cljrs_gc::release_alloc_roots_keeping::<Value>(mark as usize, slots);
+    // No safepoint separates the release above from the copies below, so the
+    // unrooted originals are still readable.
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if i < 64 && kept & (1 << i) != 0 {
+            continue;
+        }
+        #[cfg(not(feature = "no-gc"))]
+        if cljrs_gc::region::address_in_active_region(*slot as usize) {
+            continue;
+        }
+        *slot = box_or_intern_val(unsafe { val_ref(*slot) }.clone());
+    }
+}
+
+/// Mark the allocation-root stack before a direct call or on loop entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_frame_mark() -> u64 {
+    cljrs_gc::alloc_root_mark() as u64
+}
+
+/// Close the frame opened by [`rt_frame_mark`] around a direct call, keeping
+/// only `result` alive.
+///
+/// # Safety
+/// `result` must be a valid pointer.
+#[unsafe(no_mangle)]
+#[cljrs_export_macro::catch_realization(throw_str, signal_error)]
+pub unsafe extern "C" fn rt_frame_return(mark: u64, result: *const Value) -> *const Value {
+    // A throwing callee leaves its frame to an outer release: the error path
+    // may still hold values that nothing else roots.
+    if rt_error_pending() != 0 {
+        return result;
+    }
+    let mut slot = [result];
+    release_keeping(mark, &mut slot);
+    slot[0]
+}
+
+/// Release the previous iteration's allocations at a loop back-edge.
+///
+/// # Safety
+/// `slots` must point to `n` valid `*const Value` pointers, or may be null when
+/// `n` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_frame_recur(mark: u64, slots: *mut *const Value, n: u64) {
+    if rt_error_pending() != 0 {
+        return;
+    }
+    let slots: &mut [*const Value] = if n == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(slots, n as usize) }
+    };
+    release_keeping(mark, slots);
+}
+
+/// Run a compiled closure body in its own allocation frame.
+///
+/// The closure wrappers are how compiled functions are reached from
+/// `rt_call`, and nothing else scopes what the body allocates.  The result
+/// stays rooted in the caller's frame, matching `env::callback::invoke`.
+fn in_alloc_frame(
+    body: impl FnOnce() -> cljrs_value::ValueResult<Value>,
+) -> cljrs_value::ValueResult<Value> {
+    let result = {
+        let _frame = cljrs_gc::push_alloc_frame();
+        body()
+    };
+    match &result {
+        Ok(value) | Err(cljrs_value::ValueError::Thrown(value)) => {
+            cljrs_gc::retain_in_alloc_frame(value)
+        }
+        Err(_) => {}
+    }
+    result
 }
 
 // ── Safepoint ───────────────────────────────────────────────────────────────
@@ -338,7 +431,7 @@ pub unsafe extern "C" fn rt_const_keyword(ptr: *const u8, len: u64) -> *const Va
     intern_keyword(name)
 }
 
-/// Create a symbol.  `ptr`/`len` is the simple name.
+/// Create a symbol from its reader spelling, including namespace and version.
 ///
 /// # Safety
 /// `ptr` must point to valid UTF-8 data of `len` bytes.
@@ -347,7 +440,7 @@ pub unsafe extern "C" fn rt_const_keyword(ptr: *const u8, len: u64) -> *const Va
 pub unsafe extern "C" fn rt_const_symbol(ptr: *const u8, len: u64) -> *const Value {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as *const () as usize) };
     let name = std::str::from_utf8(bytes).unwrap_or("??");
-    box_val(Value::symbol(Symbol::simple(name)))
+    box_val(Value::symbol(Symbol::parse(name)))
 }
 
 /// Materialize an exact regex, ratio, or BigDecimal constant from its source
@@ -508,7 +601,7 @@ fn signal_error(error: cljrs_value::ValueError) -> *const Value {
         ValueError::Cancelled => ResourceError::Cancelled,
         ValueError::MemoryLimitExceeded(fault) => ResourceError::Memory(fault),
         ValueError::Thrown(value) => return unsafe { rt_throw(box_val(value)) },
-        other => return throw_str(other.to_string()),
+        other => return throw_error(other),
     };
     PENDING_RESOURCE_ERROR.with(|slot| {
         slot.borrow_mut().get_or_insert(resource);
@@ -528,15 +621,15 @@ fn compiled_result(ptr: *const Value) -> cljrs_value::ValueResult<Value> {
 }
 
 fn throw_str(msg: String) -> *const Value {
-    let exc = box_val(Value::Error(GcPtr::new(
-        cljrs_value::error::ExceptionInfo::new(
-            cljrs_value::ValueError::Other(msg.clone()),
-            msg,
-            None,
-            None,
-        ),
+    throw_error(cljrs_value::ValueError::Other(msg))
+}
+
+fn throw_error(error: cljrs_value::ValueError) -> *const Value {
+    let msg = error.to_string();
+    let exc = Value::Error(GcPtr::new_critical(cljrs_value::error::ExceptionInfo::new(
+        error, msg, None, None,
     )));
-    unsafe { rt_throw(exc) }
+    unsafe { rt_throw(&exc) }
 }
 
 /// Raise an out-of-bounds condition carrying the structured
@@ -807,7 +900,7 @@ pub unsafe extern "C" fn rt_unchecked_add(a: *const Value, b: *const Value) -> *
         (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x + y)),
         (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 + y)),
         (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x + *y as f64)),
-        _ => rt_const_nil(),
+        _ => delegate_core("unchecked-add", vec![a.clone(), b.clone()]),
     }
 }
 
@@ -824,7 +917,7 @@ pub unsafe extern "C" fn rt_unchecked_sub(a: *const Value, b: *const Value) -> *
         (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x - y)),
         (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 - y)),
         (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x - *y as f64)),
-        _ => rt_const_nil(),
+        _ => delegate_core("unchecked-subtract", vec![a.clone(), b.clone()]),
     }
 }
 
@@ -841,7 +934,7 @@ pub unsafe extern "C" fn rt_unchecked_mul(a: *const Value, b: *const Value) -> *
         (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x * y)),
         (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 * y)),
         (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x * *y as f64)),
-        _ => rt_const_nil(),
+        _ => delegate_core("unchecked-multiply", vec![a.clone(), b.clone()]),
     }
 }
 
@@ -851,14 +944,10 @@ pub unsafe extern "C" fn rt_unchecked_mul(a: *const Value, b: *const Value) -> *
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_div(a: *const Value, b: *const Value) -> *const Value {
     bump_boxed_arith();
-    let a = unsafe { val_ref(a) };
-    let b = unsafe { val_ref(b) };
-    match (a, b) {
-        (Value::Long(x), Value::Long(y)) if *y != 0 => intern_long(x / y),
-        (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x / y)),
-        (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 / y)),
-        (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x / *y as f64)),
-        _ => rt_const_nil(),
+    let args = [unsafe { val_ref(a) }.clone(), unsafe { val_ref(b) }.clone()];
+    match cljrs_runtime::builtins::builtins::builtin_div(&args) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -871,9 +960,12 @@ pub unsafe extern "C" fn rt_rem(a: *const Value, b: *const Value) -> *const Valu
     let a = unsafe { val_ref(a) };
     let b = unsafe { val_ref(b) };
     match (a, b) {
-        (Value::Long(x), Value::Long(y)) if *y != 0 => intern_long(x % y),
-        (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x % y)),
-        _ => rt_const_nil(),
+        (Value::Long(x), Value::Long(y)) if *y != 0 => intern_long(x.wrapping_rem(*y)),
+        // Zero and non-finite operands throw, which the builtin does.
+        (Value::Double(x), Value::Double(y)) if *y != 0.0 && x.is_finite() && y.is_finite() => {
+            box_val(Value::Double(x % y))
+        }
+        _ => delegate_core("rem", vec![a.clone(), b.clone()]),
     }
 }
 
@@ -900,7 +992,10 @@ pub unsafe extern "C" fn rt_eq(a: *const Value, b: *const Value) -> *const Value
     bump_boxed_arith();
     let a = unsafe { val_ref(a) };
     let b = unsafe { val_ref(b) };
-    intern_bool(a == b)
+    match cljrs_runtime::env::gas::with_native_work(|| a == b) {
+        Ok(result) => intern_bool(result),
+        Err(error) => signal_error(error),
+    }
 }
 
 /// Type-strict equality for the `case` macro: Long/BigInt are interchangeable;
@@ -954,7 +1049,7 @@ pub unsafe extern "C" fn rt_lt(a: *const Value, b: *const Value) -> *const Value
         (Value::Double(x), Value::Double(y)) => x < y,
         (Value::Long(x), Value::Double(y)) => (*x as f64) < *y,
         (Value::Double(x), Value::Long(y)) => *x < (*y as f64),
-        _ => false,
+        _ => return delegate_core("<", vec![a.clone(), b.clone()]),
     };
     intern_bool(result)
 }
@@ -972,7 +1067,7 @@ pub unsafe extern "C" fn rt_gt(a: *const Value, b: *const Value) -> *const Value
         (Value::Double(x), Value::Double(y)) => x > y,
         (Value::Long(x), Value::Double(y)) => (*x as f64) > *y,
         (Value::Double(x), Value::Long(y)) => *x > (*y as f64),
-        _ => false,
+        _ => return delegate_core(">", vec![a.clone(), b.clone()]),
     };
     intern_bool(result)
 }
@@ -990,7 +1085,7 @@ pub unsafe extern "C" fn rt_lte(a: *const Value, b: *const Value) -> *const Valu
         (Value::Double(x), Value::Double(y)) => x <= y,
         (Value::Long(x), Value::Double(y)) => (*x as f64) <= *y,
         (Value::Double(x), Value::Long(y)) => *x <= (*y as f64),
-        _ => false,
+        _ => return delegate_core("<=", vec![a.clone(), b.clone()]),
     };
     intern_bool(result)
 }
@@ -1008,7 +1103,7 @@ pub unsafe extern "C" fn rt_gte(a: *const Value, b: *const Value) -> *const Valu
         (Value::Double(x), Value::Double(y)) => x >= y,
         (Value::Long(x), Value::Double(y)) => (*x as f64) >= *y,
         (Value::Double(x), Value::Long(y)) => *x >= (*y as f64),
-        _ => false,
+        _ => return delegate_core(">=", vec![a.clone(), b.clone()]),
     };
     intern_bool(result)
 }
@@ -1241,6 +1336,9 @@ pub unsafe extern "C" fn rt_region_alloc_cons(
 ) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
+    if !is_cons_tail(&t) {
+        return delegate_core("cons", vec![h, t]);
+    }
     let cons = CljxCons { head: h, tail: t };
     let ptr = region_alloc_box(handle, cons);
     region_box_val(handle, Value::Cons(ptr))
@@ -1395,6 +1493,15 @@ pub unsafe extern "C" fn rt_alloc_list(elems: *const *const Value, n: u64) -> *c
     box_coll_val(Value::List(alloc_inner_coll(list)))
 }
 
+/// Whether `v` can be a cons cell's tail as-is.  Any other seqable has to be
+/// turned into a seq first, which `builtin_cons` does.
+fn is_cons_tail(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Nil | Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
+    )
+}
+
 /// Allocate a cons cell.
 ///
 /// # Safety
@@ -1404,6 +1511,9 @@ pub unsafe extern "C" fn rt_alloc_list(elems: *const *const Value, n: u64) -> *c
 pub unsafe extern "C" fn rt_alloc_cons(head: *const Value, tail: *const Value) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
+    if !is_cons_tail(&t) {
+        return delegate_core("cons", vec![h, t]);
+    }
     box_coll_val(Value::Cons(alloc_inner_coll(CljxCons { head: h, tail: t })))
 }
 
@@ -1421,14 +1531,12 @@ pub unsafe extern "C" fn rt_get(coll: *const Value, key: *const Value) -> *const
     let result = match coll {
         Value::Map(m) => m.get(key),
         Value::TypeInstance(ti) => ti.get().fields.get(key),
-        Value::Vector(v) => {
-            if let Value::Long(i) = key {
-                v.get().nth(*i as usize).cloned()
-            } else {
-                None
-            }
+        Value::Vector(v) if matches!(key, Value::Long(_)) => {
+            let Value::Long(i) = key else { unreachable!() };
+            v.get().nth(*i as usize).cloned()
         }
-        _ => None,
+        Value::Nil => None,
+        _ => return delegate_core("get", vec![coll.clone(), key.clone()]),
     };
     box_or_intern_val(result.unwrap_or(Value::Nil))
 }
@@ -1446,19 +1554,23 @@ pub unsafe extern "C" fn rt_count(coll: *const Value) -> *const Value {
         Value::Map(m) => m.count(),
         Value::Set(s) => s.count(),
         Value::List(l) => l.get().count(),
-        Value::Str(s) => s.get().len(),
+        Value::Str(s) => s.get().chars().count(),
         Value::Nil => 0,
         // Lazy/cons seqs — e.g. the result of `filter`/`map`/`mapcat` — must
         // be walked and realized to be counted.  Without this arm `count`
         // returns 0 for every lazy seq, silently corrupting any
         // `(count (filter …))` computation.
-        Value::Cons(_) | Value::LazySeq(_) => {
+        Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
             let _root = cljrs_runtime::env::gc_roots::root_value(coll);
             let mut count = 0usize;
             let mut current = coll.clone();
             loop {
                 match current {
                     Value::Nil => break,
+                    Value::ChunkedCons(c) => {
+                        count += c.get().chunk().len();
+                        current = c.get().rest().clone();
+                    }
                     Value::Cons(c) => {
                         count += 1;
                         current = c.get().tail.clone();
@@ -1482,7 +1594,7 @@ pub unsafe extern "C" fn rt_count(coll: *const Value) -> *const Value {
             }
             count
         }
-        _ => 0,
+        _ => return delegate_core("count", vec![coll.clone()]),
     };
     intern_long(n as i64)
 }
@@ -1722,12 +1834,16 @@ fn realize_seq_elems(coll: &Value) -> cljrs_value::ValueResult<Option<Vec<Value>
         Value::Set(s) => Some(s.iter().cloned().collect()),
         Value::List(l) => Some(l.get().iter().cloned().collect()),
         Value::Nil => Some(Vec::new()),
-        Value::Cons(_) | Value::LazySeq(_) => {
+        Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
             let mut out = Vec::new();
             let mut current = coll.clone();
             loop {
                 match current {
                     Value::Nil => break,
+                    Value::ChunkedCons(c) => {
+                        out.extend_from_slice(c.get().chunk());
+                        current = c.get().rest().clone();
+                    }
                     Value::Cons(c) => {
                         out.push(c.get().head.clone());
                         current = c.get().tail.clone();
@@ -1863,8 +1979,8 @@ pub unsafe extern "C" fn rt_is_empty(coll: *const Value) -> *const Value {
         Value::Set(s) => s.is_empty(),
         Value::List(l) => l.get().is_empty(),
         Value::Nil => true,
-        Value::Cons(_) => false,
-        _ => false,
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
+        _ => return delegate_core("empty?", vec![coll.clone()]),
     };
     intern_bool(empty)
 }
@@ -1885,6 +2001,7 @@ pub unsafe extern "C" fn rt_first(coll: *const Value) -> *const Value {
         },
         Value::List(l) => box_or_intern_val(l.get().first().cloned().unwrap_or(Value::Nil)),
         Value::Cons(c) => box_or_intern_val(c.get().head.clone()),
+        Value::ChunkedCons(c) => box_or_intern_val(c.get().head().clone()),
         Value::Nil => intern_nil(),
         // Lazy sequences: realize one step, then take the first of that.
         Value::LazySeq(ls) => {
@@ -1919,17 +2036,22 @@ pub unsafe extern "C" fn rt_rest(coll: *const Value) -> *const Value {
             let rest = (*l.get().rest()).clone();
             box_coll_val(Value::List(alloc_inner_coll(rest)))
         }
-        Value::Vector(v) => {
-            if v.get().count() <= 1 {
-                box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty())))
-            } else {
-                let items: Vec<Value> = v.get().iter().skip(1).cloned().collect();
-                box_coll_val(Value::List(alloc_inner_coll(PersistentList::from_iter(
-                    items,
-                ))))
-            }
+        Value::Vector(v) if v.get().count() <= 1 => {
+            box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty())))
         }
-        Value::Cons(c) => box_coll_val(c.get().tail.clone()),
+        Value::Vector(v) => {
+            let seq = box_val(chunk::vector_seq(v));
+            unsafe { rt_rest(seq) }
+        }
+        Value::Cons(c) => match &c.get().tail {
+            // A nil tail ends the chain; `rest` still answers an empty seq.
+            Value::Nil => box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty()))),
+            tail => box_coll_val(tail.clone()),
+        },
+        Value::ChunkedCons(c) => match c.get().tail() {
+            Value::Nil => box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty()))),
+            tail => box_coll_val(tail),
+        },
         // `(rest nil)` / `(rest <empty>)` is the empty seq, never nil.
         Value::Nil => box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty()))),
         // Lazy sequences: realize one step, then take the rest of that.
@@ -1990,24 +2112,32 @@ pub unsafe extern "C" fn rt_assoc(
     // `builtin_assoc`) — `unwrap_meta()` above only peels it off to dispatch
     // on the underlying collection kind.
     match m {
-        Value::Map(map) => {
-            let new_map = map.assoc(k, v);
-            box_coll_val(apply_meta(Value::Map(new_map), meta))
-        }
+        Value::Map(map) => match map.try_assoc(k, v) {
+            Ok(new_map) => box_coll_val(apply_meta(Value::Map(new_map), meta)),
+            Err(e) => throw_str(e.to_string()),
+        },
         Value::TypeInstance(ti) => {
             let mut fields = ti.get().fields.clone();
             fields = fields.assoc(k, v);
-            box_coll_val(apply_meta(
-                Value::TypeInstance(alloc_inner_coll(TypeInstance {
-                    type_tag: ti.get().type_tag.clone(),
-                    fields,
-                    mutable: ti.get().mutable.clone(),
-                    kind: ti.get().kind,
-                })),
-                meta,
-            ))
+            match ti.get().with_fields(fields) {
+                Ok(updated) => box_coll_val(apply_meta(
+                    Value::TypeInstance(alloc_inner_coll(updated)),
+                    meta,
+                )),
+                Err(e) => throw_str(e.to_string()),
+            }
         }
-        _ => rt_const_nil(),
+        Value::Vector(vec) => {
+            if let Value::Long(i) = k
+                && let Ok(idx) = usize::try_from(i)
+                && let Some(new_vec) = vec.get().assoc_nth(idx, v.clone())
+            {
+                return box_coll_val(apply_meta(Value::Vector(alloc_inner_coll(new_vec)), meta));
+            }
+            // Out-of-range or non-integer index: the builtin raises the error.
+            delegate_core("assoc", vec![m_ref.clone(), k, v])
+        }
+        _ => delegate_core("assoc", vec![m_ref.clone(), k, v]),
     }
 }
 
@@ -2041,11 +2171,13 @@ pub unsafe extern "C" fn rt_conj(coll: *const Value, val: *const Value) -> *cons
             ))
         }
         Value::Set(s) => {
-            // Sorted sets: delegate to interpreter (rare path)
-            let new_set = s.conj(val);
-            box_coll_val(apply_meta(Value::Set(new_set), meta))
+            // Sorted sets: the element must be comparable with the others.
+            match s.try_conj(val) {
+                Ok(new_set) => box_coll_val(apply_meta(Value::Set(new_set), meta)),
+                Err(e) => throw_str(e.to_string()),
+            }
         }
-        _ => rt_const_nil(),
+        _ => delegate_core("conj", vec![coll_ref.clone(), val]),
     }
 }
 
@@ -2121,39 +2253,44 @@ pub unsafe extern "C" fn rt_make_fn(
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
+        shape: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
         arity: cljrs_value::Arity::Fixed(param_count),
         func: Arc::new(move |args: &[Value]| {
-            if args.len() != param_count {
-                return Err(cljrs_value::ValueError::ArityError {
-                    name: "compiled-fn".to_string(),
-                    expected: param_count.to_string(),
-                    got: args.len(),
-                });
-            }
+            in_alloc_frame(|| {
+                if args.len() != param_count {
+                    return Err(cljrs_value::ValueError::ArityError {
+                        name: "compiled-fn".to_string(),
+                        expected: param_count.to_string(),
+                        got: args.len(),
+                    });
+                }
 
-            // Build the full argument array: captures + args
-            let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_params);
+                // Build the full argument array: captures + args
+                let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_params);
 
-            // Add captured values as pointers
-            for cap in captured_values.iter() {
-                all_ptrs.push(box_val(cap.clone()));
-            }
+                // Add captured values as pointers
+                for cap in captured_values.iter() {
+                    all_ptrs.push(box_val(cap.clone()));
+                }
 
-            // Add user args as pointers
-            for arg in args {
-                all_ptrs.push(box_val(arg.clone()));
-            }
+                // Add user args as pointers
+                for arg in args {
+                    all_ptrs.push(box_val(arg.clone()));
+                }
 
-            // Call the compiled function.
-            // The compiled function signature is:
-            //   extern "C" fn(*const Value, *const Value, ...) -> *const Value
-            // We call it via a trampoline that passes args through a pointer array.
-            let result_ptr = unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_params) };
+                // Call the compiled function.
+                // The compiled function signature is:
+                //   extern "C" fn(*const Value, *const Value, ...) -> *const Value
+                // We call it via a trampoline that passes args through a pointer array.
+                let result_ptr =
+                    unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_params) };
 
-            compiled_result(result_ptr)
+                compiled_result(result_ptr)
+            })
         }),
     };
 
@@ -2195,12 +2332,24 @@ pub unsafe extern "C" fn rt_make_fn_variadic(
         Arc::from([])
     };
 
+    // The compiled function receives: captures + fixed_params + 1 (rest seq).
     let fn_addr = fn_ptr as usize;
-    // Compiled function receives: captures + fixed_params + 1 (rest list)
-    let total_compiled_params = ncaptures + fixed_count + 1;
+
+    // Entry point for arguments already shaped `(fixed…, rest)`.
+    let packed: cljrs_value::NativeFnFunc = {
+        let captured_values = captured_values.clone();
+        Arc::new(move |args: &[Value]| {
+            in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+        })
+    };
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
+        shape: Some(Arc::new(cljrs_value::CompiledShape {
+            max_fixed: None,
+            variadic: Some((fixed_count, packed.clone())),
+        })),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
@@ -2213,31 +2362,7 @@ pub unsafe extern "C" fn rt_make_fn_variadic(
                     got: args.len(),
                 });
             }
-
-            let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled_params);
-
-            // Add captured values
-            for cap in captured_values.iter() {
-                all_ptrs.push(box_val(cap.clone()));
-            }
-
-            // Add fixed args
-            for arg in &args[..fixed_count] {
-                all_ptrs.push(box_val(arg.clone()));
-            }
-
-            // Pack remaining args into a list for the rest parameter
-            let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-            let rest_list = if rest_args.is_empty() {
-                Value::Nil
-            } else {
-                Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-            };
-            all_ptrs.push(box_val(rest_list));
-
-            let result_ptr =
-                unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled_params) };
-            compiled_result(result_ptr)
+            in_alloc_frame(|| packed(&pack_args(fixed_count, args)))
         }),
     };
 
@@ -2307,69 +2432,66 @@ pub unsafe extern "C" fn rt_make_fn_multi(
         cljrs_value::Arity::Variadic { min: min_params }
     };
 
+    let max_fixed = arity_table
+        .iter()
+        .filter(|(_, _, v)| !v)
+        .map(|(_, pc, _)| *pc)
+        .max();
+    // The variadic arity's entry point, taking `(fixed…, rest)`.
+    let variadic = arity_table
+        .iter()
+        .find(|(_, _, v)| *v)
+        .map(|&(fn_addr, fixed_count, _)| {
+            let captured_values = captured_values.clone();
+            let packed: cljrs_value::NativeFnFunc = Arc::new(move |args: &[Value]| {
+                in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+            });
+            (fixed_count, packed)
+        });
+    let shape = cljrs_value::CompiledShape {
+        max_fixed,
+        variadic: variadic.clone(),
+    };
+
     let fn_name = name.clone();
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
+        consuming_func: None,
+        shape: Some(Arc::new(shape)),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name,
         arity,
         func: Arc::new(move |args: &[Value]| {
-            let argc = args.len();
-            // Try exact match on fixed arities first.
-            let matched = arity_table.iter().find(|(_, pc, v)| !v && *pc == argc);
-            if let Some(&(fn_addr, _pc, _v)) = matched {
-                let total_params = ncaptures + argc;
-                let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_params);
-                for cap in captured_values.iter() {
-                    all_ptrs.push(box_val(cap.clone()));
+            in_alloc_frame(|| {
+                let argc = args.len();
+                // Try exact match on fixed arities first.
+                let matched = arity_table.iter().find(|(_, pc, v)| !v && *pc == argc);
+                if let Some(&(fn_addr, _pc, _v)) = matched {
+                    return call_with_captures(fn_addr, &captured_values, args);
                 }
-                for arg in args {
-                    all_ptrs.push(box_val(arg.clone()));
-                }
-                let result_ptr =
-                    unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_params) };
-                return compiled_result(result_ptr);
-            }
 
-            // Try variadic arity (argc >= fixed_count).
-            let variadic_match = arity_table.iter().find(|(_, pc, v)| *v && argc >= *pc);
-            if let Some(&(fn_addr, fixed_count, _)) = variadic_match {
-                // Compiled function receives: captures + fixed_params + 1 (rest list)
-                let total_compiled = ncaptures + fixed_count + 1;
-                let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled);
-                for cap in captured_values.iter() {
-                    all_ptrs.push(box_val(cap.clone()));
+                // Try variadic arity (argc >= fixed_count).
+                if let Some((fixed_count, packed)) = &variadic
+                    && argc >= *fixed_count
+                {
+                    return packed(&pack_args(*fixed_count, args));
                 }
-                for arg in &args[..fixed_count] {
-                    all_ptrs.push(box_val(arg.clone()));
-                }
-                // Pack remaining args into a list
-                let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-                let rest_list = if rest_args.is_empty() {
-                    Value::Nil
-                } else {
-                    Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-                };
-                all_ptrs.push(box_val(rest_list));
-                let result_ptr =
-                    unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled) };
-                return compiled_result(result_ptr);
-            }
 
-            // No matching arity found.
-            let counts: Vec<String> = arity_table
-                .iter()
-                .map(
-                    |(_, pc, v)| {
-                        if *v { format!("{pc}+") } else { pc.to_string() }
-                    },
-                )
-                .collect();
-            Err(cljrs_value::ValueError::ArityError {
-                name: fn_name.to_string(),
-                expected: counts.join(" or "),
-                got: argc,
+                // No matching arity found.
+                let counts: Vec<String> = arity_table
+                    .iter()
+                    .map(
+                        |(_, pc, v)| {
+                            if *v { format!("{pc}+") } else { pc.to_string() }
+                        },
+                    )
+                    .collect();
+                Err(cljrs_value::ValueError::ArityError {
+                    name: fn_name.to_string(),
+                    expected: counts.join(" or "),
+                    got: argc,
+                })
             })
         }),
     };
@@ -2377,282 +2499,49 @@ pub unsafe extern "C" fn rt_make_fn_multi(
     box_val(Value::NativeFunction(GcPtr::new(native_fn)))
 }
 
+/// `args` as `(fixed…, rest)`: the arguments past `fixed_count` as a list, or
+/// nil.
+fn pack_args(fixed_count: usize, args: &[Value]) -> Vec<Value> {
+    let mut packed = args[..fixed_count].to_vec();
+    let rest = &args[fixed_count..];
+    packed.push(if rest.is_empty() {
+        Value::Nil
+    } else {
+        Value::List(GcPtr::new(PersistentList::from_iter(rest.to_vec())))
+    });
+    packed
+}
+
+/// Call the compiled function at `fn_addr` with its captures followed by `args`.
+fn call_with_captures(
+    fn_addr: usize,
+    captures: &[Value],
+    args: &[Value],
+) -> cljrs_value::ValueResult<Value> {
+    let ptrs: Vec<*const Value> = captures
+        .iter()
+        .chain(args)
+        .map(|value| box_val(value.clone()))
+        .collect();
+    let result_ptr = unsafe { rt_call_compiled(fn_addr, ptrs.as_ptr(), ptrs.len()) };
+    compiled_result(result_ptr)
+}
+
 /// Call a compiled function by passing arguments through a pointer array.
 ///
-/// This is a trampoline: the compiled function expects individual pointer-sized
-/// arguments, but we have them in an array. We dispatch based on the argument
-/// count (up to a reasonable maximum).
+/// `nargs` counts captures as well as parameters.  Codegen rejects closures
+/// wider than [`cljrs_ir::MAX_NATIVE_ARITY`], so every closure value fits.
 ///
 /// # Safety
-/// `fn_addr` must be a valid function pointer. `args` must point to `nargs`
-/// valid `*const Value` pointers.
+/// `fn_addr` must be a valid function pointer taking `nargs` arguments.
+/// `args` must point to `nargs` valid `*const Value` pointers.
 unsafe fn rt_call_compiled(
     fn_addr: usize,
     args: *const *const Value,
     nargs: usize,
 ) -> *const Value {
     let args = unsafe { std::slice::from_raw_parts(args, nargs) };
-
-    match nargs {
-        0 => {
-            let f: extern "C" fn() -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f()
-        }
-        1 => {
-            let f: extern "C" fn(*const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0])
-        }
-        2 => {
-            let f: extern "C" fn(*const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1])
-        }
-        3 => {
-            let f: extern "C" fn(*const Value, *const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2])
-        }
-        4 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3])
-        }
-        5 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4])
-        }
-        6 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4], args[5])
-        }
-        7 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-            )
-        }
-        8 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-            )
-        }
-        9 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-            )
-        }
-        10 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9],
-            )
-        }
-        11 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10],
-            )
-        }
-        12 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11],
-            )
-        }
-        13 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12],
-            )
-        }
-        14 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13],
-            )
-        }
-        15 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14],
-            )
-        }
-        16 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-            )
-        }
-        _ => {
-            // The compiled-function trampoline supports up to a fixed maximum
-            // arity (captures + params).  Exceeding it is rare but must never
-            // silently corrupt results (the previous behaviour returned nil,
-            // which produced wrong answers, e.g. a reduce over a let-bound
-            // collection whose closure over-captures enclosing locals).  Log
-            // loudly and surface a thrown error.  `total_params = ncaptures +
-            // param_count`, so this only triggers for closures that capture an
-            // unusually large number of enclosing locals.
-            eprintln!(
-                "[rt] error: compiled function arity {nargs} exceeds trampoline maximum (16)"
-            );
-            signal_error(cljrs_value::ValueError::Thrown(Value::Str(GcPtr::new(
-                format!("compiled function arity {nargs} exceeds trampoline maximum (16)"),
-            ))));
-            rt_const_nil()
-        }
-    }
+    unsafe { cljrs_runtime::tiered::jit_state::dispatch_jit_call(fn_addr as *const (), args) }
 }
 
 // ── Global variable access ──────────────────────────────────────────────────
@@ -2729,6 +2618,19 @@ pub unsafe extern "C" fn rt_load_global(
         if let Some(val) = globals.lookup_in_ns(&current_ns, &format!("{ns}/{name}")) {
             return box_or_intern_val(val);
         }
+        // JVM class names resolve to themselves, as on the other tiers.
+        if cljrs_runtime::interp::eval::is_jvm_class_name(name) {
+            return box_val(Value::symbol(cljrs_value::Symbol::simple(name)));
+        }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        let problem = if globals.lookup_var_in_ns(&resolved, name).is_some() {
+            "unbound var"
+        } else {
+            "var not found"
+        };
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "{problem} {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -2825,6 +2727,10 @@ pub unsafe extern "C" fn rt_load_var(
         {
             return box_val(Value::Var(var));
         }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "var not found {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -2950,10 +2856,10 @@ pub unsafe extern "C" fn rt_is_nil(v: *const Value) -> *const Value {
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_is_seq(v: *const Value) -> *const Value {
-    let v = unsafe { val_ref(v) };
+    let v = unsafe { val_ref(v) }.unwrap_meta();
     intern_bool(matches!(
         v,
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_)
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
     ))
 }
 
@@ -2973,7 +2879,9 @@ pub unsafe extern "C" fn rt_is_vector(v: *const Value) -> *const Value {
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_is_map(v: *const Value) -> *const Value {
-    intern_bool(matches!(unsafe { val_ref(v) }.unwrap_meta(), Value::Map(_)))
+    intern_bool(cljrs_runtime::builtins::records::is_map(unsafe {
+        val_ref(v)
+    }))
 }
 
 // ── Identity ────────────────────────────────────────────────────────────────
@@ -2999,9 +2907,8 @@ pub unsafe extern "C" fn rt_identical(a: *const Value, b: *const Value) -> *cons
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_str(v: *const Value) -> *const Value {
-    let v = unsafe { val_ref(v) };
-    let s = format!("{}", PrintValue(v));
-    box_val(Value::Str(GcPtr::new(s)))
+    let v = unsafe { val_ref(v) }.clone();
+    delegate_core("str", vec![v])
 }
 
 /// `(str a b c ...)` — variadic str, concatenates PrintValue representations.
@@ -3012,13 +2919,7 @@ pub unsafe extern "C" fn rt_str(v: *const Value) -> *const Value {
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_str_n(elems: *const *const Value, n: i64) -> *const Value {
     let args = unsafe { collect_args(elems, n) };
-    let mut result = String::new();
-    for v in &args {
-        if !matches!(v, Value::Nil) {
-            result.push_str(&format!("{}", PrintValue(v)));
-        }
-    }
-    box_val(Value::Str(GcPtr::new(result)))
+    delegate_core("str", args)
 }
 
 /// `(println a b c ...)` — variadic println, space-separated PrintValue representations.
@@ -3074,7 +2975,7 @@ pub unsafe extern "C" fn rt_dissoc(m: *const Value, k: *const Value) -> *const V
     // `builtin_dissoc`).
     match m {
         Value::Map(map) => box_coll_val(apply_meta(Value::Map(map.dissoc(k)), meta)),
-        _ => box_coll_val(m.clone()),
+        _ => delegate_core("dissoc", vec![m_ref.clone(), k.clone()]),
     }
 }
 
@@ -3093,38 +2994,43 @@ pub unsafe extern "C" fn rt_disj(set: *const Value, val: *const Value) -> *const
     // `builtin_disj`).
     match set {
         Value::Set(s) => box_coll_val(apply_meta(Value::Set(s.disj(val)), meta)),
-        _ => box_coll_val(set.clone()),
+        _ => delegate_core("disj", vec![set_ref.clone(), val.clone()]),
     }
 }
 
-/// `(nth coll idx)`.
+/// Destructuring lookup, equivalent to `(nth coll idx nil)`.
 ///
 /// # Safety
 /// Both pointers must be valid.
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_nth(coll: *const Value, idx: *const Value) -> *const Value {
-    let coll = unsafe { val_ref(coll) }.unwrap_meta();
-    let idx = unsafe { val_ref(idx) };
-    let i = match idx {
-        Value::Long(n) => *n as usize,
-        _ => return rt_const_nil(),
-    };
-    match coll {
-        // Return interior pointer for Vector — no alloc.
-        Value::Vector(v) => match v.get().nth(i) {
-            Some(val) => val as *const Value,
-            None => intern_nil(),
-        },
-        Value::List(l) => box_or_intern_val(l.get().iter().nth(i).cloned().unwrap_or(Value::Nil)),
-        Value::Str(s) => box_or_intern_val(
-            s.get()
-                .chars()
-                .nth(i)
-                .map(Value::Char)
-                .unwrap_or(Value::Nil),
-        ),
-        _ => intern_nil(),
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, true)
+}
+
+/// Strict user lookup, `(nth coll idx)`.
+///
+/// # Safety
+/// Both pointers must be valid.
+#[unsafe(no_mangle)]
+#[cljrs_export_macro::catch_realization(throw_str, signal_error)]
+pub unsafe extern "C" fn rt_nth_strict(coll: *const Value, idx: *const Value) -> *const Value {
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, false)
+}
+
+fn rt_nth_impl(coll: &Value, idx: &Value, lenient: bool) -> *const Value {
+    // A successful vector lookup can return an interior pointer. Misses,
+    // conversions and other collection types use the canonical builtin.
+    if let (Value::Vector(v), Value::Long(index)) = (coll.unwrap_meta(), idx)
+        && let Ok(index) = usize::try_from(*index)
+        && let Some(value) = v.get().nth(index)
+    {
+        return value;
+    }
+    let default = lenient.then_some(&Value::Nil);
+    match cljrs_runtime::builtins::builtins::nth(coll, idx, default) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -3143,7 +3049,7 @@ pub unsafe extern "C" fn rt_kwargs_map(rest: *const Value) -> *const Value {
     let items = match cljrs_runtime::interp::destructure::value_to_seq_vec(unsafe { val_ref(rest) })
     {
         Ok(items) => items,
-        Err(error) => return throw_str(error.to_string()),
+        Err(error) => return signal_error(error),
     };
     match Value::from_kwargs_rest(items) {
         // The result is a map the caller just built, or — for a single trailing
@@ -3166,15 +3072,8 @@ pub unsafe extern "C" fn rt_contains(coll: *const Value, key: *const Value) -> *
     let result = match coll {
         Value::Map(m) => m.contains_key(key),
         Value::Set(s) => s.contains(key),
-        Value::Vector(v) => {
-            if let Value::Long(i) = key {
-                let i = *i as usize;
-                i < v.get().count()
-            } else {
-                false
-            }
-        }
-        _ => false,
+        Value::Nil => false,
+        _ => return delegate_core("contains?", vec![coll.clone(), key.clone()]),
     };
     intern_bool(result)
 }
@@ -3188,6 +3087,18 @@ pub unsafe extern "C" fn rt_contains(coll: *const Value, key: *const Value) -> *
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
+    // A lazy seq can realize to nil, an empty collection, or another lazy
+    // seq. Unwrap iteratively before testing emptiness, without forcing a
+    // non-empty cons's tail. In particular, `next` relies on this to return
+    // actual nil rather than a truthy lazy wrapper at the end of a sequence.
+    let mut coll = coll;
+    while let Value::LazySeq(ls) = unsafe { val_ref(coll) }.unwrap_meta() {
+        let _root = cljrs_runtime::env::gc_roots::root_value(unsafe { val_ref(coll) });
+        coll = match ls.get().try_realize() {
+            Ok(value) => box_val(value),
+            Err(error) => return signal_error(error),
+        };
+    }
     let coll_ref = unsafe { val_ref(coll) }.unwrap_meta();
     match coll_ref {
         Value::Nil => rt_const_nil(),
@@ -3199,47 +3110,13 @@ pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
                 coll
             }
         }
-        Value::Vector(v) => {
-            if v.get().count() == 0 {
-                rt_const_nil()
-            } else {
-                // Return same pointer — rt_first/rt_rest handle Value::Vector directly,
-                // so we avoid O(n) PersistentList allocation here.
-                coll
-            }
-        }
-        Value::Map(m) => {
-            if m.count() == 0 {
-                rt_const_nil()
-            } else {
-                // rt_first/rt_rest don't handle Map, so we must materialise the entry list.
-                let mut pairs = Vec::new();
-                m.for_each(|k, v| {
-                    pairs.push(Value::map_entry(k.clone(), v.clone()));
-                });
-                box_val(Value::List(GcPtr::new(PersistentList::from_iter(pairs))))
-            }
-        }
-        Value::Set(s) => {
-            if s.count() == 0 {
-                rt_const_nil()
-            } else {
-                // rt_first/rt_rest don't handle Set, so we must materialise.
-                let items: Vec<Value> = s.iter().cloned().collect();
-                box_val(Value::List(GcPtr::new(PersistentList::from_iter(items))))
-            }
-        }
-        Value::Str(s) => {
-            if s.get().is_empty() {
-                rt_const_nil()
-            } else {
-                let chars: Vec<Value> = s.get().chars().map(Value::Char).collect();
-                box_val(Value::List(GcPtr::new(PersistentList::from_iter(chars))))
-            }
-        }
         // Already a seq — return same pointer.
-        Value::Cons(_) | Value::LazySeq(_) => coll,
-        _ => rt_const_nil(),
+        Value::Cons(_) | Value::ChunkedCons(_) => coll,
+        // A chunked seq, as the interpreter returns, so that compiled code sees
+        // the same chunking. Only one chunk is built here.
+        Value::Vector(v) => box_or_intern_val(chunk::vector_seq(v)),
+        // Everything else goes to the builtin.
+        _ => delegate_core("seq", vec![coll_ref.clone()]),
     }
 }
 
@@ -3261,7 +3138,9 @@ pub unsafe extern "C" fn rt_lazy_seq(thunk_fn: *const Value) -> *const Value {
         fn force(&self) -> cljrs_value::ValueResult<Value> {
             let _root = cljrs_runtime::env::gc_roots::root_value(&self.0);
             cljrs_runtime::env::callback::invoke(&self.0, vec![]).map_err(|e| match e {
-                cljrs_value::ValueError::Cancelled => e,
+                cljrs_value::ValueError::Cancelled
+                | cljrs_value::ValueError::GasExhausted
+                | cljrs_value::ValueError::Thrown(_) => e,
                 other => cljrs_value::ValueError::Other(format!("{other}")),
             })
         }
@@ -3310,7 +3189,7 @@ pub unsafe extern "C" fn rt_transient(coll: *const Value) -> *const Value {
         Value::Set(SetValue::Hash(s)) => box_val(Value::TransientSet(GcPtr::new(
             TransientSet::new_from_set(s.get()),
         ))),
-        _ => box_val(coll.clone()),
+        _ => delegate_core("transient", vec![coll.clone()]),
     }
 }
 
@@ -3328,19 +3207,12 @@ pub unsafe extern "C" fn rt_assoc_bang(
     let t = unsafe { val_ref(t) };
     let k = unsafe { val_ref(k) }.clone();
     let v = unsafe { val_ref(v) }.clone();
-    match t {
-        Value::TransientMap(m) => {
-            let _ = m.get().assoc(k, v);
-            box_val(t.clone())
-        }
-        Value::TransientVector(tv) => {
-            if let Value::Long(idx) = &k {
-                let _ = tv.get().set(*idx as usize, v);
-            }
-            box_val(t.clone())
-        }
-        _ => box_val(t.clone()),
+    if let Value::TransientMap(m) = t
+        && m.get().assoc(k.clone(), v.clone()).is_ok()
+    {
+        return box_val(t.clone());
     }
+    delegate_core("assoc!", vec![t.clone(), k, v])
 }
 
 /// `(conj! t v)`.
@@ -3352,28 +3224,15 @@ pub unsafe extern "C" fn rt_assoc_bang(
 pub unsafe extern "C" fn rt_conj_bang(t: *const Value, v: *const Value) -> *const Value {
     let t = unsafe { val_ref(t) };
     let v = unsafe { val_ref(v) }.clone();
-    match t {
-        Value::TransientVector(tv) => {
-            let _ = tv.get().append(v);
-            box_val(t.clone())
-        }
-        Value::TransientMap(m) => {
-            // (conj! transient-map [k v])
-            if let Value::Vector(pair) = &v
-                && pair.get().count() == 2
-            {
-                let k = pair.get().nth(0).cloned().unwrap_or(Value::Nil);
-                let val = pair.get().nth(1).cloned().unwrap_or(Value::Nil);
-                let _ = m.get().assoc(k, val);
-            }
-            box_val(t.clone())
-        }
-        Value::TransientSet(s) => {
-            let _ = s.get().conj(v);
-            box_val(t.clone())
-        }
-        _ => box_val(t.clone()),
+    let appended = match t {
+        Value::TransientVector(tv) => tv.get().append(v.clone()).is_ok(),
+        Value::TransientSet(set) => set.get().conj(v.clone()).is_ok(),
+        _ => false,
+    };
+    if appended {
+        return box_val(t.clone());
     }
+    delegate_core("conj!", vec![t.clone(), v])
 }
 
 /// `(persistent! t)`.
@@ -3397,7 +3256,7 @@ pub unsafe extern "C" fn rt_persistent_bang(t: *const Value) -> *const Value {
             Ok(s) => box_val(Value::Set(SetValue::Hash(GcPtr::new(s)))),
             Err(error) => signal_error(error),
         },
-        _ => box_val(t.clone()),
+        _ => delegate_core("persistent!", vec![t.clone()]),
     }
 }
 
@@ -3471,15 +3330,11 @@ pub unsafe extern "C" fn rt_atom_swap(
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_apply(f: *const Value, arglist: *const Value) -> *const Value {
     let f = unsafe { val_ref(f) }.clone();
-    let arglist = unsafe { val_ref(arglist) };
+    let args = vec![unsafe { val_ref(arglist) }.clone()];
 
     let _root = cljrs_runtime::env::gc_roots::root_value(&f);
-    let args = match cljrs_runtime::interp::destructure::value_to_seq_vec(arglist) {
-        Ok(args) => args,
-        Err(error) => return signal_error(error),
-    };
 
-    match cljrs_runtime::env::callback::invoke(&f, args) {
+    match cljrs_runtime::env::callback::invoke_apply(&f, args) {
         Ok(result) => box_val(result),
         Err(error) => signal_error(error),
     }
@@ -3495,6 +3350,20 @@ fn call_global_value(ns: &str, name: &str, args: Vec<Value>) -> cljrs_value::Val
         .ok_or_else(|| cljrs_value::ValueError::Other(format!("unbound global {ns}/{name}")))?;
     cljrs_runtime::env::callback::invoke(&callee, args)
 }
+/// Run the canonical `clojure.core/name` builtin for inputs a bridge has no
+/// native fast path for.
+///
+/// A bridge must never answer for a type it does not handle: a catch-all that
+/// returns nil, false or the input silently diverges from the tree-walking
+/// interpreter.  The result is boxed on the GC heap rather than in the active
+/// region, because escape analysis only reasons about the fast-path results.
+fn delegate_core(name: &str, args: Vec<Value>) -> *const Value {
+    match call_global_value("clojure.core", name, args) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
+    }
+}
+
 fn call_global_fn(ns: &str, name: &str, args: Vec<Value>) -> *const Value {
     match call_global_value(ns, name, args) {
         Ok(value) => box_invoke_result(value),
@@ -3665,8 +3534,11 @@ pub unsafe extern "C" fn rt_into(to: *const Value, from: *const Value) -> *const
     // `assoc`, and size-optimal) rather than per-element `assoc` so there are
     // no intermediate map boxes; the result is region-boxed when a region is
     // open.  Only taken when every source element is a clean key/value pair
-    // (a 2-element vector/list) or the source is itself a map.
+    // (a 2-element vector/list) or the source is itself a map.  Sorted
+    // targets go through the interpreter so they stay sorted and reject
+    // incomparable keys.
     if let Value::Map(to_map) = to_ref
+        && !matches!(to_map, MapValue::Sorted(_))
         && let Some(new_pairs) = into_map_pairs(from_ref)
     {
         // Existing entries first, then the new pairs so they win on conflict.
@@ -3762,7 +3634,8 @@ pub unsafe extern "C" fn rt_pop(coll: *const Value) -> *const Value {
     match coll_ref {
         Value::Vector(v) => match v.get().pop() {
             Some(new_pv) => box_coll_val(Value::Vector(alloc_inner_coll(new_pv))),
-            None => rt_const_nil(),
+            // Popping an empty vector is an error; the builtin raises it.
+            None => delegate_core("pop", vec![coll_ref.clone()]),
         },
         _ => {
             let coll_val = coll_ref.clone();
@@ -3799,7 +3672,11 @@ pub unsafe extern "C" fn rt_mapcat(f: *const Value, coll: *const Value) -> *cons
     // Fast path: f is a Map and coll is a Vector.
     // Applies the map lookup to each element and concatenates the resulting
     // collections into a new Vector — entirely in the active region if present.
-    if let (Value::Map(m), Value::Vector(v)) = (f_ref, coll_ref) {
+    if let (Value::Map(m), Value::Vector(v)) = (f_ref, coll_ref)
+        && v.get()
+            .iter()
+            .all(|elem| matches!(m.get(elem), None | Some(Value::Set(_) | Value::Vector(_))))
+    {
         let mut result = PersistentVector::empty();
         for elem in v.get().iter() {
             if let Some(neighbors) = m.get(elem) {
@@ -3818,7 +3695,8 @@ pub unsafe extern "C" fn rt_mapcat(f: *const Value, coll: *const Value) -> *cons
                 }
             }
         }
-        return box_coll_val(Value::Vector(alloc_inner_coll(result)));
+        let list = PersistentList::from_iter(result.iter().cloned());
+        return box_coll_val(Value::List(alloc_inner_coll(list)));
     }
     let f_val = f_ref.clone();
     let coll_val = coll_ref.clone();
@@ -3850,8 +3728,8 @@ pub unsafe extern "C" fn rt_repeatedly(n: *const Value, f: *const Value) -> *con
                 Err(error) => return signal_error(error),
             }
         }
-        let pv = PersistentVector::from_iter(items);
-        return box_coll_val(Value::Vector(alloc_inner_coll(pv)));
+        let list = PersistentList::from_iter(items);
+        return box_coll_val(Value::List(alloc_inner_coll(list)));
     }
     let n = n_ref.clone();
     let f = f_ref.clone();
@@ -4526,6 +4404,9 @@ pub fn anchor_rt_symbols() {
     std::hint::black_box(rt_first as *const () as usize);
     std::hint::black_box(rt_rest as *const () as usize);
     std::hint::black_box(rt_next as *const () as usize);
+    std::hint::black_box(rt_frame_mark as *const () as usize);
+    std::hint::black_box(rt_frame_return as *const () as usize);
+    std::hint::black_box(rt_frame_recur as *const () as usize);
     std::hint::black_box(rt_assoc as *const () as usize);
     std::hint::black_box(rt_conj as *const () as usize);
     std::hint::black_box(rt_call as *const () as usize);
@@ -4551,6 +4432,7 @@ pub fn anchor_rt_symbols() {
     std::hint::black_box(rt_dissoc as *const () as usize);
     std::hint::black_box(rt_disj as *const () as usize);
     std::hint::black_box(rt_nth as *const () as usize);
+    std::hint::black_box(rt_nth_strict as *const () as usize);
     std::hint::black_box(rt_kwargs_map as *const () as usize);
     std::hint::black_box(rt_contains as *const () as usize);
     std::hint::black_box(rt_seq as *const () as usize);
@@ -4858,18 +4740,32 @@ use std::sync::RwLock;
 
 static KW_INTERN: OnceLock<RwLock<std::collections::HashMap<String, SharedVal>>> = OnceLock::new();
 static PROTO_ICS: OnceLock<RwLock<Vec<Arc<ProtoIcCell>>>> = OnceLock::new();
-/// Resolved versioned values cached by compiled call sites, keyed by
-/// `"<ns>/<name@commit>"`.  Versioned bindings are immutable, so entries are
-/// never invalidated; the table permanently roots each boxed value.
-static VERSIONED_IC: OnceLock<RwLock<std::collections::HashMap<String, SharedVal>>> =
-    OnceLock::new();
+/// One isolate's resolved versioned values.
+#[derive(Default)]
+struct VersionedIc {
+    /// Boxed values keyed by `"<ns>/<name@commit>"`.  Versioned bindings are
+    /// immutable, so entries are never invalidated; the table permanently
+    /// roots each boxed value on this isolate's heap.
+    by_key: std::collections::HashMap<String, GcPtr<Value>>,
+    /// The same pointers keyed by a call site in **shared** (AOT) code: the
+    /// addresses of the site's `ns` and `name` string constants, which live
+    /// in the binary's data and are never reused.  It lets such a site find
+    /// its value without building the string key.
+    by_site: std::collections::HashMap<(usize, usize), usize>,
+}
+
+thread_local! {
+    /// Versioned values resolved by compiled call sites of this isolate.
+    ///
+    /// Per isolate, not per process: a versioned value is usually a function,
+    /// which holds pointers into the heap of the isolate that loaded its
+    /// namespace.  Every isolate resolves its own.
+    static VERSIONED_IC: std::cell::RefCell<VersionedIc> =
+        std::cell::RefCell::new(VersionedIc::default());
+}
 
 fn kw_intern_table() -> &'static RwLock<std::collections::HashMap<String, SharedVal>> {
     KW_INTERN.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
-}
-
-fn versioned_ic_table() -> &'static RwLock<std::collections::HashMap<String, SharedVal>> {
-    VERSIONED_IC.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
 }
 
 fn proto_ic_table() -> &'static RwLock<Vec<Arc<ProtoIcCell>>> {
@@ -4897,11 +4793,15 @@ fn ensure_ic_tracer_registered() {
                     visitor.visit(&v.0);
                 }
             }
-            if let Some(table) = VERSIONED_IC.get() {
-                for v in table.read().unwrap().values() {
-                    visitor.visit(&v.0);
+            // The tracer runs on the thread that owns this heap, so this is
+            // the table of the isolate being collected.
+            let _ = VERSIONED_IC.try_with(|table| {
+                if let Ok(table) = table.try_borrow() {
+                    for v in table.by_key.values() {
+                        visitor.visit(v);
+                    }
                 }
-            }
+            });
             if let Some(ics) = PROTO_ICS.get() {
                 for cell in ics.read().unwrap().iter() {
                     if let Some(entry) = cell.0.lock().unwrap().as_ref() {
@@ -4974,21 +4874,30 @@ pub unsafe extern "C" fn rt_kw_ic_fill(ptr: *const u8, len: u64, slot: *mut usiz
 
 /// Versioned-load inline-cache fill (slow path, once per call site).
 ///
-/// Compiled code keeps an 8-byte writable slot per versioned `LoadGlobal`
-/// site (`ns/name@sha`).  Versioned bindings are immutable for the lifetime
-/// of the process, so the slot is filled once and never invalidated — no
-/// epoch or rebind machinery is needed.  On the first execution this bridge
-/// resolves the symbol through the shared versioned resolver (which may
-/// lazily load the `ns@sha` namespace from embedded source or git), interns
-/// the boxed value in a permanently rooted table, and stores the stable
+/// JIT code keeps an 8-byte writable slot per versioned `LoadGlobal` site
+/// (`ns/name@sha`).  Versioned bindings are immutable for the lifetime of the
+/// process, so the slot is filled once and never invalidated — no epoch or
+/// rebind machinery is needed.  On the first execution this bridge resolves
+/// the symbol through the shared versioned resolver (which may lazily load
+/// the `ns@sha` namespace from embedded source or git), interns the boxed
+/// value in the isolate's permanently rooted table, and stores the stable
 /// pointer into the slot.
 ///
-/// Resolution failure leaves the slot empty (so a later execution retries)
+/// The cached value belongs to the calling isolate.  A slot is therefore
+/// valid only in code that one isolate runs, which holds for JIT code (each
+/// runtime compiles its own) and not for AOT code, which every isolate in the
+/// process shares.  AOT call sites pass a **null** `slot` and call this
+/// bridge every time; it then answers from the isolate's table, keyed by the
+/// addresses of the site's `ns` and `name` constants.
+///
+/// Resolution failure leaves the caches empty (so a later execution retries)
 /// and surfaces a pending exception.
 ///
 /// # Safety
-/// `ns_ptr`/`name_ptr` must describe valid UTF-8; `slot` must point to the
-/// call site's 8-byte data slot.
+/// `ns_ptr`/`name_ptr` must describe valid UTF-8, and when `slot` is null
+/// they must stay valid and unmoved for the life of the process; a non-null
+/// `slot` must point to the call site's 8-byte data slot, in code that only
+/// the calling isolate runs.
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_load_global_versioned_ic(
@@ -4998,6 +4907,20 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
     name_len: u64,
     slot: *mut usize,
 ) -> *const Value {
+    let site = (ns_ptr as usize, name_ptr as usize);
+    if slot.is_null()
+        && let Some(raw) = VERSIONED_IC.with(|table| table.borrow().by_site.get(&site).copied())
+    {
+        return raw as *const Value;
+    }
+    // Record a resolved pointer where this call site will find it next time.
+    let remember = |raw: *const Value| {
+        if slot.is_null() {
+            VERSIONED_IC.with(|table| table.borrow_mut().by_site.insert(site, raw as usize));
+        } else {
+            unsafe { *slot = raw as usize };
+        }
+    };
     let ns = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(ns_ptr, ns_len as usize))
     };
@@ -5013,9 +4936,15 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
     };
 
     let key = format!("{ns}/{name}");
-    if let Some(v) = versioned_ic_table().read().unwrap().get(&key) {
-        let raw = v.0.get() as *const Value;
-        unsafe { *slot = raw as usize };
+    let cached = VERSIONED_IC.with(|table| {
+        table
+            .borrow()
+            .by_key
+            .get(&key)
+            .map(|v| v.get() as *const Value)
+    });
+    if let Some(raw) = cached {
+        remember(raw);
         return raw;
     }
 
@@ -5043,21 +4972,27 @@ pub unsafe extern "C" fn rt_load_global_versioned_ic(
             #[cfg(feature = "no-gc")]
             let val = cljrs_value::publish::publish_value(val);
             ensure_ic_tracer_registered();
-            let mut table = versioned_ic_table().write().unwrap();
-            // Re-check under the write lock so a racing resolution of the
-            // same symbol cannot replace (and un-root) a pointer already
-            // handed out.
-            if let Some(v) = table.get(&key) {
-                let raw = v.0.get() as *const Value;
-                unsafe { *slot = raw as usize };
+            // Resolving may have loaded the namespace, and loading runs code
+            // that can reach this same symbol.  Re-check so that resolution
+            // cannot replace (and un-root) a pointer already handed out.
+            let cached = VERSIONED_IC.with(|table| {
+                table
+                    .borrow()
+                    .by_key
+                    .get(&key)
+                    .map(|v| v.get() as *const Value)
+            });
+            if let Some(raw) = cached {
+                remember(raw);
                 return raw;
             }
             #[cfg(feature = "no-gc")]
             let _storage = cljrs_gc::alloc_ctx::StaticCtxGuard::new();
+            // Allocate before borrowing the table: the root tracer reads it.
             let ptr = GcPtr::new(val);
             let raw = ptr.get() as *const Value;
-            table.insert(key, SharedVal(ptr));
-            unsafe { *slot = raw as usize };
+            VERSIONED_IC.with(|table| table.borrow_mut().by_key.insert(key, ptr));
+            remember(raw);
             raw
         }
         Err(e) => {
@@ -5127,6 +5062,18 @@ pub unsafe extern "C" fn rt_call_ic(
             }
         }
 
+        // A `reify` instance brings its own impls. They also vary per instance,
+        // so a type tag cannot stand for them in the cache. `rt_call` reports a
+        // method that the instance does not implement.
+        if let Some(methods) = dispatch_val.instance_methods()
+            && methods.implements(&pf_ref.protocol)
+        {
+            return match methods.get(&pf_ref.protocol, &pf_ref.method_name) {
+                Some(impl_fn) => invoke_boxed(impl_fn, unsafe { collect_args(args, nargs as i64) }),
+                None => unsafe { rt_call(callee, args, nargs) },
+            };
+        }
+
         let generation = cljrs_value::protocol_generation();
         let callee_id = pf.get() as *const _ as usize;
 
@@ -5150,6 +5097,11 @@ pub unsafe extern "C" fn rt_call_ic(
                         .protocol
                         .get()
                         .protect_implementation(&entry.tag, &pf_ref.method_name);
+                    #[cfg(feature = "no-gc")]
+                    pf_ref
+                        .protocol
+                        .get()
+                        .protect_implementation("Object", &pf_ref.method_name);
                     drop(guard);
                     jit_stats::PROTO_IC_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return invoke_boxed(&impl_fn, unsafe { collect_args(args, nargs as i64) });
@@ -5162,20 +5114,11 @@ pub unsafe extern "C" fn rt_call_ic(
         // `rt_call` for the canonical error path.
         jit_stats::PROTO_IC_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tag = cljrs_runtime::env::apply::type_tag_of(dispatch_val);
-        let impl_fn = {
-            let impls = pf_ref.protocol.get().impls.lock().unwrap();
-            cljrs_runtime::env::apply::find_protocol_impl(
-                &impls,
-                tag.as_ref(),
-                pf_ref.method_name.as_ref(),
-            )
-        };
+        let impl_fn = pf_ref
+            .protocol
+            .get()
+            .lookup_implementation(&tag, &pf_ref.method_name);
         if let Some(impl_fn) = impl_fn {
-            #[cfg(feature = "no-gc")]
-            pf_ref
-                .protocol
-                .get()
-                .protect_implementation(&tag, &pf_ref.method_name);
             ensure_ic_tracer_registered();
             let entry = ProtoIcEntry {
                 callee: callee_id,
@@ -5402,6 +5345,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_symbols_preserve_reader_identity() {
+        let _frame = cljrs_gc::push_alloc_frame();
+        for text in [
+            "plain",
+            "bulwark.commands/register!",
+            "/",
+            "clojure.core//",
+            "library/f@abc1234",
+        ] {
+            // The bytes remain valid for the complete ABI call.
+            let actual = unsafe { rt_const_symbol(text.as_ptr(), text.len() as u64) };
+            assert_eq!(
+                unsafe { val_ref(actual) },
+                &Value::symbol(Symbol::parse(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn boxed_abi_bridges_have_realization_boundaries() {
         let source = include_str!("rt_abi.rs");
         let mut checked = 0;
@@ -5508,7 +5471,7 @@ mod tests {
                     let _fn_root = cljrs_runtime::env::gc_roots::root_value(&f);
                     let to = Value::Vector(GcPtr::new(PersistentVector::empty()));
                     let _to_root = cljrs_runtime::env::gc_roots::root_value(&to);
-                    for op in 0..9 {
+                    for op in 0..11 {
                         assert!(take_pending_exception_value().is_none());
                         let result = unsafe {
                             match op {
@@ -5527,6 +5490,8 @@ mod tests {
                                         .unwrap();
                                     rt_call(&hash, [&lazy as *const Value].as_ptr(), 1)
                                 }
+                                9 => rt_seq(&lazy),
+                                10 => rt_next(&lazy),
                                 _ => unreachable!(),
                             }
                         };
@@ -5710,6 +5675,28 @@ mod tests {
     }
 
     #[test]
+    fn test_eq_native_work_exhaustion_is_typed() {
+        use cljrs_runtime::env::gas::{GasGuard, GasMeter};
+        let left = Value::Vector(GcPtr::new(PersistentVector::from_iter(
+            (0..200).map(Value::Long),
+        )));
+        let right = Value::Vector(GcPtr::new(PersistentVector::from_iter(
+            (0..200).map(Value::Long),
+        )));
+        let meter = GasMeter::new(10);
+        {
+            let _guard = GasGuard::install(meter);
+            let result = unsafe { rt_eq(&left, &right) };
+            assert!(matches!(
+                compiled_result(result),
+                Err(cljrs_value::ValueError::GasExhausted)
+            ));
+        }
+        let result = unsafe { rt_eq(&left, &right) };
+        assert!(matches!(compiled_result(result), Ok(Value::Bool(true))));
+    }
+
+    #[test]
     fn test_alloc_vector() {
         let elems = [rt_const_long(1), rt_const_long(2), rt_const_long(3)];
         let v = unsafe { rt_alloc_vector(elems.as_ptr(), 3) };
@@ -5743,6 +5730,23 @@ mod tests {
             "count of a 3-element cons chain must be 3, got {:?}",
             unsafe { &*n }
         );
+    }
+
+    #[test]
+    fn test_count_unicode_strings() {
+        for (text, expected) in [
+            ("", 0),
+            ("ascii", 5),
+            ("café", 4),
+            ("日本語", 3),
+            ("😀", 1),
+            ("e\u{301}", 2),
+        ] {
+            let value = Value::string(text);
+            let _root = cljrs_runtime::env::gc_roots::root_value(&value);
+            let count = unsafe { rt_count(&value) };
+            assert_eq!(unsafe { &*count }, &Value::Long(expected), "{text:?}");
+        }
     }
 }
 
@@ -5851,10 +5855,8 @@ mod resource_review_tests {
             assert_eq!(bytes, invocation.accounted_bytes());
             assert_eq!(slot, 0);
             assert!(
-                !versioned_ic_table()
-                    .read()
-                    .unwrap()
-                    .contains_key(&format!("{ns}/{name}"))
+                !VERSIONED_IC
+                    .with(|table| table.borrow().by_key.contains_key(&format!("{ns}/{name}")))
             );
         }
         let invocation = cljrs_gc::alloc_ctx::InvocationGuard::new(4096);

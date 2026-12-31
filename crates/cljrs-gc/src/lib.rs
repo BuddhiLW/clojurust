@@ -48,14 +48,15 @@ pub use config::{GC_CANCELLATION as CONFIG_CANCELLATION, GcConfig, GcParked};
 
 #[cfg(not(feature = "no-gc"))]
 pub use gc_full::{
-    AllocRootGuard, GcHeap, HEAP, HeapProxy, push_alloc_frame, trace_thread_alloc_roots,
+    AllocRootGuard, GcHeap, HEAP, HeapProxy, alloc_root_mark, push_alloc_frame,
+    release_alloc_roots_keeping, retain_in_alloc_frame, trace_thread_alloc_roots,
 };
 #[cfg(feature = "no-gc")]
 pub use nogc_stubs::{
     AllocRootGuard, CONFIG_CANCELLATION, GcConfig, GcHeap, GcParked, HEAP, MutatorGuard, StwGuard,
-    begin_stw, check_cancellation, gc_requested, park_thread, push_alloc_frame, register_mutator,
-    registered_threads, request_gc, safepoint, take_gc_request, unpark_thread,
-    wait_for_threads_to_park,
+    alloc_root_mark, begin_stw, check_cancellation, gc_requested, park_thread, push_alloc_frame,
+    register_mutator, registered_threads, release_alloc_roots_keeping, request_gc,
+    retain_in_alloc_frame, safepoint, take_gc_request, unpark_thread, wait_for_threads_to_park,
 };
 
 /// Return `true` if `addr` was allocated by the global `StaticArena`.
@@ -279,6 +280,9 @@ mod nogc_box {
 #[derive(Default)]
 pub struct MarkVisitor {
     pub(crate) grey: Vec<*mut GcBoxHeader>,
+    /// Record the immediately reachable headers in `grey` without marking
+    /// them (see [`retain_in_alloc_frame`]).
+    pub(crate) collect_only: bool,
 }
 
 #[cfg(feature = "no-gc")]
@@ -326,6 +330,10 @@ impl MarkVisitor {
 
     pub unsafe fn mark_header(&mut self, header: *mut GcBoxHeader) {
         use gc_header::GC_INITIAL_LIVES;
+        if self.collect_only {
+            self.grey.push(header);
+            return;
+        }
         let h = unsafe { &*header };
         if h.lives.get() < GC_INITIAL_LIVES {
             h.lives.set(GC_INITIAL_LIVES);
@@ -359,6 +367,10 @@ impl GcVisitor for MarkVisitor {
             return;
         }
         let raw = ptr.raw();
+        if self.collect_only {
+            self.grey.push(raw as *mut GcBoxHeader);
+            return;
+        }
         let header = unsafe { &(*raw).header };
         if header.lives.get() < GC_INITIAL_LIVES {
             header.lives.set(GC_INITIAL_LIVES);
@@ -794,13 +806,30 @@ impl<T: Trace + 'static> Drop for GcPtr<T> {
 /// `StaticGcPtr<T>` wraps `*const T` — it does **not** involve a `GcBox`
 /// header — so it is independent of the GC build mode and carries no GC
 /// overhead.
+///
+/// `StaticGcPtr<T>` is `Send`/`Sync` only when `T: Sync`, because all copies
+/// share the same pointee.  A pointer to a type with unsynchronised interior
+/// mutability cannot cross threads:
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<cljrs_gc::StaticGcPtr<std::cell::Cell<u8>>>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<cljrs_gc::StaticGcPtr<std::cell::Cell<u8>>>();
+/// ```
 pub struct StaticGcPtr<T: 'static>(NonNull<T>);
 
-// SAFETY: program-lifetime allocations are never moved, freed, or mutated
-// after the initial write.  The stored types (Keyword, Symbol, …) are
-// themselves `Sync` (no unsynchronised interior mutability).
-unsafe impl<T: 'static> Send for StaticGcPtr<T> {}
-unsafe impl<T: 'static> Sync for StaticGcPtr<T> {}
+// SAFETY: program-lifetime allocations are never moved or freed, so a
+// `StaticGcPtr<T>` behaves exactly like a `&'static T`: every copy hands out
+// shared `&T` borrows of one pointee, and the pointee is never dropped.  Like
+// `&T`, it is therefore `Send` and `Sync` only when `T: Sync`; without that
+// bound a `Cell` (or any other unsynchronised interior mutability) stored
+// here could be mutated from two threads at once (issue #553).
+unsafe impl<T: Sync + 'static> Send for StaticGcPtr<T> {}
+unsafe impl<T: Sync + 'static> Sync for StaticGcPtr<T> {}
 
 impl<T: 'static> StaticGcPtr<T> {
     /// Borrow the contained value.
@@ -1078,7 +1107,7 @@ mod gc_full {
                 pre_count,
                 pre_memory
             );
-            let mark_start = std::time::Instant::now();
+            let mark_start = web_time::Instant::now();
             let mut visitor = MarkVisitor::new();
             trace_roots(&mut visitor);
             crate::mutator::trace_suspended(&mut visitor);
@@ -1099,7 +1128,7 @@ mod gc_full {
             visitor.drain();
             let mark_elapsed = mark_start.elapsed();
 
-            let sweep_start = std::time::Instant::now();
+            let sweep_start = web_time::Instant::now();
             let mut inner = self.inner.lock().unwrap();
             let mut live: Vec<*mut GcBoxHeader> = Vec::with_capacity(inner.count);
             let mut dead: Vec<*mut GcBoxHeader> = Vec::new();
@@ -1339,6 +1368,61 @@ mod gc_full {
         }
     }
 
+    /// The current depth of the allocation-root stack.
+    ///
+    /// For compiled code, which cannot hold an [`AllocRootGuard`]: take a mark,
+    /// run, then pass it to [`release_alloc_roots_keeping`].
+    pub fn alloc_root_mark() -> usize {
+        ALLOC_ROOTS.with(|roots| roots.borrow().len())
+    }
+
+    /// Unroot every allocation made since `mark`, except the boxes whose value
+    /// is one of `keep` (at most 64 are considered).
+    ///
+    /// Bit `i` of the result is set when `keep[i]` named such a box, which then
+    /// stays rooted. A clear bit means `keep[i]` is not a box allocated since
+    /// `mark` (it may be older, static, region-allocated, or a pointer into
+    /// another object's storage): the caller must copy the value into rooted
+    /// storage before its next safepoint.
+    pub fn release_alloc_roots_keeping<T: Trace + 'static>(mark: usize, keep: &[*const T]) -> u64 {
+        let offset = std::mem::offset_of!(GcBox<T>, value);
+        let keep = &keep[..keep.len().min(64)];
+        let all = keep
+            .len()
+            .checked_sub(1)
+            .map_or(0, |n| u64::MAX >> (63 - n));
+        ALLOC_ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            if mark >= roots.len() {
+                return 0;
+            }
+            let mut found = 0u64;
+            let mut kept = [std::ptr::null_mut::<GcBoxHeader>(); 64];
+            let mut n_kept = 0;
+            // Newest first: a result is usually the last thing allocated.
+            for &header in roots[mark..].iter().rev() {
+                if found == all {
+                    break;
+                }
+                let value = header as usize + offset;
+                let mut matched = false;
+                for (i, ptr) in keep.iter().enumerate() {
+                    if *ptr as usize == value {
+                        found |= 1 << i;
+                        matched = true;
+                    }
+                }
+                if matched && n_kept < kept.len() {
+                    kept[n_kept] = header;
+                    n_kept += 1;
+                }
+            }
+            roots.truncate(mark);
+            roots.extend_from_slice(&kept[..n_kept]);
+            found
+        })
+    }
+
     pub fn push_alloc_frame() -> AllocRootGuard {
         let saved_len = ALLOC_ROOTS.with(|roots| roots.borrow().len());
         AllocRootGuard { saved_len }
@@ -1346,6 +1430,24 @@ mod gc_full {
 
     fn register_alloc(header: *mut GcBoxHeader) {
         ALLOC_ROOTS.with(|roots| roots.borrow_mut().push(header));
+    }
+
+    /// Root the objects `value` refers to directly in the current allocation
+    /// frame, as if they had just been allocated there.
+    ///
+    /// A callee that scopes its own allocations in a frame unroots them when
+    /// it returns. A native caller that keeps the result only in Rust storage
+    /// (e.g. buffering keys across further callbacks) uses this to keep it
+    /// alive until the caller's own frame ends. Only the immediate references
+    /// are recorded, and their mark state is left untouched; a collection
+    /// traces their children from these roots as usual.
+    pub fn retain_in_alloc_frame(value: &impl Trace) {
+        let mut visitor = MarkVisitor {
+            grey: Vec::new(),
+            collect_only: true,
+        };
+        value.trace(&mut visitor);
+        ALLOC_ROOTS.with(|roots| roots.borrow_mut().extend(visitor.grey));
     }
 
     pub fn trace_thread_alloc_roots(visitor: &mut MarkVisitor) {
@@ -1491,11 +1593,37 @@ mod nogc_stubs {
     pub fn push_alloc_frame() -> AllocRootGuard {
         AllocRootGuard
     }
+    pub fn retain_in_alloc_frame<T: crate::Trace>(_value: &T) {}
+    pub fn alloc_root_mark() -> usize {
+        0
+    }
+    /// Nothing is rooted without a collector, so every pointer counts as kept.
+    pub fn release_alloc_roots_keeping<T: crate::Trace + 'static>(
+        _mark: usize,
+        _keep: &[*const T],
+    ) -> u64 {
+        u64::MAX
+    }
 }
 
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod static_gc_ptr_tests {
+    use super::StaticGcPtr;
+
+    /// Positive control for the `compile_fail` doctests on `StaticGcPtr`:
+    /// a `Sync` pointee keeps the pointer `Send + Sync` (issue #553).
+    #[test]
+    fn static_gc_ptr_is_send_sync_for_sync_pointee() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<StaticGcPtr<u8>>();
+        assert_send_sync::<StaticGcPtr<String>>();
+        assert_send_sync::<StaticGcPtr<std::sync::Mutex<u8>>>();
+    }
+}
 
 #[cfg(all(test, not(feature = "no-gc")))]
 mod tests {
