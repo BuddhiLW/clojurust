@@ -164,8 +164,7 @@ fn default_hard_limit() -> usize {
 
     #[cfg(target_os = "windows")]
     fn get_total_ram() -> Option<usize> {
-        // `system-memory` wraps GlobalMemoryStatusEx.
-        usize::try_from(system_memory::total()).ok()
+        usize::try_from(crate::sysmem::total()).ok()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
