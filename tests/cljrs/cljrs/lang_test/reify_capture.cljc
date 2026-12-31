@@ -85,6 +85,33 @@
 (deftest a-field-reads-from-the-instance-when-a-param-reuses-the-this-name
   (is (= 3 (-get-with (->Box 3) :ignored))))
 
+(defn make-destructuring [k v]
+  (reify Getter
+    (-get [_] [k v])
+    (-get-with [_ {:keys [k]}] [k v])))
+
+(deftest a-destructured-param-shadows-a-captured-local
+  (let [g (make-destructuring :outer 1)]
+    (is (= [:outer 1] (-get g)))
+    (is (= [:param 1] (-get-with g {:k :param})))))
+
+(deftest a-captured-local-is-not-a-field
+  (is (nil? (:k (make-getter :a))))
+  (is (nil? (get (make-getter :a) :k))))
+
+(defn make-indexed [base]
+  (reify
+    clojure.lang.Indexed
+    (nth [_ i] (+ base i))
+    (nth [_ i not-found] [base i not-found])))
+
+(deftest host-interface-methods-belong-to-the-instance
+  (let [a (make-indexed 10)
+        b (make-indexed 20)]
+    (is (= [11 21] [(nth a 1) (nth b 1)]))
+    (is (= [[10 1 :none] [20 1 :none]]
+           [(nth a 1 :none) (nth b 1 :none)]))))
+
 (deftest a-reify-is-equal-only-to-itself
   (let [a (make-getter :same)
         b (make-getter :same)]

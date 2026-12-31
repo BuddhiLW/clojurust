@@ -469,7 +469,7 @@ fn lower_form(ctx: &mut LowerCtx, form: &Form) -> R {
         FormKind::Var(inner) => {
             // `#'symbol` — load the Var object.
             if let FormKind::Symbol(s) = &inner.kind {
-                let (var_ns, var_name) = split_sym(s, ctx.ns());
+                let (var_ns, var_name) = split_sym(ctx, s);
                 let dst = ctx.fresh_var();
                 ctx.emit(Inst::LoadVar(dst, var_ns, var_name));
                 Ok(dst)
@@ -697,7 +697,7 @@ fn lower_list(ctx: &mut LowerCtx, parts: &[Form]) -> R {
         // "not callable: <nil>" as soon as the caller was IR-promoted.
         "var" => {
             if let Some(FormKind::Symbol(s)) = args.first().map(|f| &f.kind) {
-                let (var_ns, var_name) = split_sym(s, ctx.ns());
+                let (var_ns, var_name) = split_sym(ctx, s);
                 let dst = ctx.fresh_var();
                 ctx.emit(Inst::LoadVar(dst, var_ns, var_name));
                 Ok(dst)
@@ -964,8 +964,8 @@ fn lower_destructure_associative(
 
         // A `:keys`/`:strs`/`:syms` directive keyword may itself be
         // namespace-qualified (`:person/keys [a b]`), supplying a default
-        // namespace for every unqualified symbol in its vector; an
-        // individual symbol's own namespace (`ui/dest`) takes precedence.
+        // namespace for every unqualified entry in its vector; an
+        // individual entry's own namespace (`ui/dest`) takes precedence.
         let directive = if let FormKind::Keyword(kname) = &k.kind {
             Some(split_ns_name(kname))
         } else {
@@ -1173,11 +1173,33 @@ fn lower_loop(ctx: &mut LowerCtx, args: &[Form]) -> R {
     }
 
     // Evaluate initial values; generate gensym names for phi nodes.
+    // Initial entry binds like `let`: each initializer sees the patterns bound
+    // by the initializers before it, so bind them in a temporary scope as we
+    // go.  The header block rebinds the patterns from the phi nodes.
     let mut binding_info: Vec<BindingInfo> = Vec::new();
+    ctx.push_scope();
     let mut i = 0;
     while i + 1 < bindings.len() {
         let pattern = bindings[i].clone();
-        let init_val = lower_form(ctx, &bindings[i + 1])?;
+        let init_val = match lower_form(ctx, &bindings[i + 1]) {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.pop_scope();
+                return Err(e);
+            }
+        };
+        if i + 2 < bindings.len() {
+            let bound = if let FormKind::Symbol(s) = &pattern.kind {
+                ctx.bind_local(Arc::from(s.as_str()), init_val);
+                Ok(())
+            } else {
+                lower_destructure_binding(ctx, &pattern, init_val)
+            };
+            if let Err(e) = bound {
+                ctx.pop_scope();
+                return Err(e);
+            }
+        }
         let gensym_name: Arc<str> = Arc::from(format!("__loop_{}", ctx.fresh_var().0).as_str());
         binding_info.push(BindingInfo {
             pattern,
@@ -1186,6 +1208,7 @@ fn lower_loop(ctx: &mut LowerCtx, args: &[Form]) -> R {
         });
         i += 2;
     }
+    ctx.pop_scope();
 
     let header = ctx.fresh_block();
     let init_block = ctx.current_block_id();
@@ -2026,7 +2049,7 @@ fn lower_binding(ctx: &mut LowerCtx, args: &[Form]) -> R {
                 "binding var must be a symbol".into(),
             ));
         };
-        let (var_ns, var_name) = split_sym(sym_str, ctx.ns());
+        let (var_ns, var_name) = split_sym(ctx, sym_str);
         let var_dst = ctx.fresh_var();
         ctx.emit(Inst::LoadVar(var_dst, var_ns, var_name));
 
@@ -2253,7 +2276,7 @@ fn lower_set_bang(ctx: &mut LowerCtx, args: &[Form]) -> R {
             "set! on a local binding (deftype mutable field)".into(),
         ));
     }
-    let (var_ns, var_name) = split_sym(sym_str, ctx.ns());
+    let (var_ns, var_name) = split_sym(ctx, sym_str);
     let var_dst = ctx.fresh_var();
     ctx.emit(Inst::LoadVar(var_dst, var_ns, var_name));
 
@@ -2347,6 +2370,9 @@ fn lower_call(ctx: &mut LowerCtx, callee_form: &Form, arg_forms: &[Form]) -> R {
     if let Some(name) = sym_name
         && let Some(bare) = core_name
         && let Some(known) = resolve_known_core_fn(bare)
+        // Division chooses its numeric category across all operands before
+        // computing a result. Keep zero-arg and variadic calls on the builtin.
+        && (known != KnownFn::Div || matches!(arg_forms.len(), 1 | 2))
     {
         // `lower_known_call` falls back to a dynamic call for unsupported
         // arities; it needs the symbol as written to resolve the var.
@@ -2459,8 +2485,8 @@ fn lower_known_call(ctx: &mut LowerCtx, known: KnownFn, name: &str, arg_forms: &
         _ => {}
     }
 
-    // Binary-foldable arithmetic/comparison?
-    if is_binary_foldable(&known) {
+    // Division reaches this path only for binary calls and unary reciprocals.
+    if known == KnownFn::Div || is_binary_foldable(&known) {
         let arg_vars: Result<Vec<VarId>, _> =
             arg_forms.iter().map(|a| lower_form(ctx, a)).collect();
         let arg_vars = arg_vars?;
@@ -2534,7 +2560,6 @@ fn is_binary_foldable(kf: &KnownFn) -> bool {
         KnownFn::Add
             | KnownFn::Sub
             | KnownFn::Mul
-            | KnownFn::Div
             | KnownFn::Rem
             | KnownFn::Mod
             | KnownFn::Eq
@@ -2566,11 +2591,14 @@ fn emit_binary_fold(ctx: &mut LowerCtx, kf: KnownFn, args: Vec<VarId>) -> R {
             ))),
         },
         1 => match &kf {
-            KnownFn::Add | KnownFn::Mul => Ok(args[0]),
-            KnownFn::Sub => {
-                let zero = ctx.emit_const(Const::Long(0));
+            KnownFn::Add | KnownFn::Mul | KnownFn::Sub => {
+                // Unary `+` and `*` must still reject a non-number, and unary
+                // `-` must keep the sign of `(- 0.0)`, which `0 - x` loses.
+                // A multiplication by 1 or -1 does both.
+                let factor = if matches!(kf, KnownFn::Sub) { -1 } else { 1 };
+                let factor = ctx.emit_const(Const::Long(factor));
                 let dst = ctx.fresh_var();
-                ctx.emit(Inst::CallKnown(dst, KnownFn::Sub, vec![zero, args[0]]));
+                ctx.emit(Inst::CallKnown(dst, KnownFn::Mul, vec![factor, args[0]]));
                 Ok(dst)
             }
             KnownFn::Div => {
@@ -2677,39 +2705,6 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(dst, KnownFn::Sub, vec![x, one]));
             Ok(Some(dst))
         }
-        "unchecked-inc" | "unchecked-inc-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-inc needs 1 arg"))?,
-            )?;
-            let one = ctx.emit_const(Const::Long(1));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedAdd, vec![x, one]));
-            Ok(Some(dst))
-        }
-        "unchecked-dec" | "unchecked-dec-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-dec needs 1 arg"))?,
-            )?;
-            let one = ctx.emit_const(Const::Long(1));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedSub, vec![x, one]));
-            Ok(Some(dst))
-        }
-        "unchecked-negate" | "unchecked-negate-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-negate needs 1 arg"))?,
-            )?;
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedSub, vec![zero, x]));
-            Ok(Some(dst))
-        }
         "not" => {
             let x = lower_form(
                 ctx,
@@ -2730,16 +2725,6 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(eq, KnownFn::Eq, vec![a, b]));
             Ok(Some(emit_not(ctx, eq)))
         }
-        "zero?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("zero? needs 1 arg"))?,
-            )?;
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::Eq, vec![x, zero]));
-            Ok(Some(dst))
-        }
         "pos?" => {
             let x = lower_form(
                 ctx,
@@ -2759,32 +2744,6 @@ fn try_inline_expansion(
             let dst = ctx.fresh_var();
             ctx.emit(Inst::CallKnown(dst, KnownFn::Lt, vec![x, zero]));
             Ok(Some(dst))
-        }
-        "even?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("even? needs 1 arg"))?,
-            )?;
-            let two = ctx.emit_const(Const::Long(2));
-            let rem = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(rem, KnownFn::Rem, vec![x, two]));
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::Eq, vec![rem, zero]));
-            Ok(Some(dst))
-        }
-        "odd?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("odd? needs 1 arg"))?,
-            )?;
-            let two = ctx.emit_const(Const::Long(2));
-            let rem = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(rem, KnownFn::Rem, vec![x, two]));
-            let zero = ctx.emit_const(Const::Long(0));
-            let eq = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(eq, KnownFn::Eq, vec![rem, zero]));
-            Ok(Some(emit_not(ctx, eq)))
         }
         "true?" => {
             let x = lower_form(
@@ -2807,39 +2766,16 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(dst, KnownFn::Identical, vec![x, f]));
             Ok(Some(dst))
         }
-        "max" => {
-            let a = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("max needs 2 args"))?,
-            )?;
-            let b = lower_form(
-                ctx,
-                args.get(1).ok_or_else(|| malformed("max needs 2 args"))?,
-            )?;
-            Ok(Some(emit_max(ctx, a, b)))
-        }
-        "min" => {
-            let a = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("min needs 2 args"))?,
-            )?;
-            let b = lower_form(
-                ctx,
-                args.get(1).ok_or_else(|| malformed("min needs 2 args"))?,
-            )?;
-            Ok(Some(emit_min(ctx, a, b)))
-        }
-        "empty?" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("empty? needs 1 arg"))?,
-            )?;
-            let seq_dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(seq_dst, KnownFn::Seq, vec![x]));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::IsNil, vec![seq_dst]));
-            Ok(Some(dst))
+        // Only the two-argument form is inlined; other arities call the function.
+        "max" | "min" if args.len() == 2 => {
+            let a = lower_form(ctx, &args[0])?;
+            let b = lower_form(ctx, &args[1])?;
+            let prefers_a = if core_name == "max" {
+                KnownFn::Gte
+            } else {
+                KnownFn::Lte
+            };
+            Ok(Some(emit_extremum(ctx, prefers_a, a, b)))
         }
         _ => Ok(None),
     }
@@ -2872,49 +2808,51 @@ fn emit_not(ctx: &mut LowerCtx, x: VarId) -> VarId {
     dst
 }
 
-fn emit_max(ctx: &mut LowerCtx, a: VarId, b: VarId) -> VarId {
-    let cmp = ctx.fresh_var();
-    ctx.emit(Inst::CallKnown(cmp, KnownFn::Gt, vec![a, b]));
-    let then_block = ctx.fresh_block();
-    let else_block = ctx.fresh_block();
-    let join_block = ctx.fresh_block();
-    ctx.finish_block(Terminator::Branch {
-        cond: cmp,
-        then_block,
-        else_block,
-    });
-    ctx.start_block(then_block);
-    let then_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(else_block);
-    let else_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(join_block);
-    let dst = ctx.fresh_var();
-    ctx.emit_phi(dst, vec![(then_exit, a), (else_exit, b)]);
-    dst
-}
+/// `(if (prefers_a a b) a (if (<= a a) b a))`: the two-argument arity of
+/// `clojure.core/max` and `min`, which this must match exactly.  `(<= a a)` is
+/// false only for NaN.
+fn emit_extremum(ctx: &mut LowerCtx, prefers_a: KnownFn, a: VarId, b: VarId) -> VarId {
+    let take_a = ctx.fresh_block();
+    let test_nan = ctx.fresh_block();
+    let take_b = ctx.fresh_block();
+    let keep_nan = ctx.fresh_block();
+    let join = ctx.fresh_block();
 
-fn emit_min(ctx: &mut LowerCtx, a: VarId, b: VarId) -> VarId {
-    let cmp = ctx.fresh_var();
-    ctx.emit(Inst::CallKnown(cmp, KnownFn::Lt, vec![a, b]));
-    let then_block = ctx.fresh_block();
-    let else_block = ctx.fresh_block();
-    let join_block = ctx.fresh_block();
+    let preferred = ctx.fresh_var();
+    ctx.emit(Inst::CallKnown(preferred, prefers_a, vec![a, b]));
     ctx.finish_block(Terminator::Branch {
-        cond: cmp,
-        then_block,
-        else_block,
+        cond: preferred,
+        then_block: take_a,
+        else_block: test_nan,
     });
-    ctx.start_block(then_block);
-    let then_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(else_block);
-    let else_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(join_block);
+
+    ctx.start_block(take_a);
+    let take_a_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(test_nan);
+    let ordered = ctx.fresh_var();
+    ctx.emit(Inst::CallKnown(ordered, KnownFn::Lte, vec![a, a]));
+    ctx.finish_block(Terminator::Branch {
+        cond: ordered,
+        then_block: take_b,
+        else_block: keep_nan,
+    });
+
+    ctx.start_block(take_b);
+    let take_b_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(keep_nan);
+    let keep_nan_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(join);
     let dst = ctx.fresh_var();
-    ctx.emit_phi(dst, vec![(then_exit, a), (else_exit, b)]);
+    ctx.emit_phi(
+        dst,
+        vec![(take_a_exit, a), (take_b_exit, b), (keep_nan_exit, a)],
+    );
     dst
 }
 
@@ -3000,7 +2938,7 @@ fn lower_symbol(ctx: &mut LowerCtx, name: &str) -> R {
         return Ok(local);
     }
     // Global reference.
-    let (ns, sym_name) = split_sym(name, ctx.ns());
+    let (ns, sym_name) = split_sym(ctx, name);
     let dst = ctx.fresh_var();
     ctx.emit(Inst::LoadGlobal(dst, ns, sym_name));
     Ok(dst)
@@ -3009,8 +2947,11 @@ fn lower_symbol(ctx: &mut LowerCtx, name: &str) -> R {
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 /// Split `"ns/name"` into `(Arc<str>, Arc<str>)`. If there is no `/`,
-/// uses the current context namespace as the namespace part.
-fn split_sym(s: &str, current_ns: &Arc<str>) -> (Arc<str>, Arc<str>) {
+/// uses the current context namespace as the namespace part.  A namespace
+/// part that is an alias in the lowering namespace is replaced by the
+/// namespace it stands for.
+fn split_sym(ctx: &LowerCtx, s: &str) -> (Arc<str>, Arc<str>) {
+    let current_ns = ctx.ns();
     // Special case: "/" is the division operator, not a namespace separator.
     if s == "/" {
         return (current_ns.clone(), Arc::from("/"));
@@ -3027,7 +2968,12 @@ fn split_sym(s: &str, current_ns: &Arc<str>) -> (Arc<str>, Arc<str>) {
             {
                 return (current_ns.clone(), Arc::from(&s[pos + 1..]));
             }
-            (Arc::from(ns_part), Arc::from(&s[pos + 1..]))
+            let ns = ctx
+                .core_shadows
+                .resolve_alias(ns_part)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(ns_part));
+            (ns, Arc::from(&s[pos + 1..]))
         }
         None => (current_ns.clone(), Arc::from(s)),
     }

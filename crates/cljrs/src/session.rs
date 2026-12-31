@@ -111,6 +111,8 @@ pub fn setup_globals(
     gc_config: Arc<GcConfig>,
     versioning: VersioningFlags,
 ) -> Arc<GlobalEnv> {
+    // Kept for the isolate factory below, which rebuilds this session.
+    let isolate_inputs = (src_paths.clone(), gc_config.clone());
     let runtime = cljrs_runtime::Runtime::builder()
         .execution_mode(cljrs_runtime::ExecutionMode::Tiered)
         .source_paths(src_paths)
@@ -167,13 +169,25 @@ pub fn setup_globals(
     cljrs_json::init(&globals);
     #[cfg(feature = "ffi")]
     cljrs_ffi::init(&globals);
+    // Let Clojure code start isolates (`spawn-isolate`).  Each one runs on its
+    // own thread with a session built from the same inputs as this one, so it
+    // resolves the same namespaces and can start isolates in turn.
+    let (src_paths, gc_config) = isolate_inputs;
+    globals.set_isolate_factory(Arc::new(move || {
+        Ok(setup_globals(
+            src_paths.clone(),
+            gc_config.clone(),
+            versioning,
+        ))
+    }));
     globals
 }
 
 /// Load the nearest `cljrs.edn` and wire its data into `globals`.
 ///
-/// Silently does nothing when no config file is found; prints a warning to
-/// stderr when the file exists but cannot be parsed.
+/// Silently does nothing when no config file is found (or discovery is off,
+/// `--no-config`); prints a warning to stderr when the file exists but cannot
+/// be parsed or is refused because another user owns it.
 fn apply_deps_config(globals: &Arc<GlobalEnv>, cwd: &Path) {
     match cljrs_project::config::load_config(cwd) {
         Ok(Some(config)) => {
@@ -201,15 +215,20 @@ fn apply_deps_config(globals: &Arc<GlobalEnv>, cwd: &Path) {
             }
             // Load the native shared library (if :rust is configured) so that
             // native functions are registered before any Clojure code runs.
+            // Subject to the trust gate: an untrusted project loads nothing.
             if let Some(rust_config) = &config.rust {
-                native::load_project_lib(rust_config, globals).unwrap_or_else(|message| {
-                    eprintln!("cljrs: {message}");
-                    std::process::exit(1)
-                });
+                native::load_project_lib(rust_config, config.root.as_deref(), globals)
+                    .unwrap_or_else(|message| {
+                        eprintln!("cljrs: {message}");
+                        std::process::exit(1)
+                    });
             }
             *globals.deps_config.write().unwrap() = Some(Arc::new(config));
         }
         Ok(None) => {}
+        Err(e @ cljrs_project::config::DepsError::ForeignOwner { .. }) => {
+            eprintln!("cljrs: warning: {e}")
+        }
         Err(e) => eprintln!("cljrs: warning: could not load cljrs.edn: {e}"),
     }
 }

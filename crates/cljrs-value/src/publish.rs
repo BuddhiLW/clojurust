@@ -143,6 +143,13 @@ fn scan(v: &Value) -> Scan {
             tag(p).join(scan(&c.head)).join(scan(&c.tail))
         }
 
+        Value::ChunkedCons(p) => {
+            let c = p.get();
+            c.chunk()
+                .iter()
+                .fold(tag(p).join(scan(c.rest())), |acc, e| acc.join(scan(e)))
+        }
+
         // Primitive arrays: contents are scalars; only the box matters.
         Value::IntArray(p) => tag(p),
         Value::LongArray(p) => tag(p),
@@ -161,9 +168,9 @@ fn scan(v: &Value) -> Scan {
         Value::WithMeta(inner, meta) => scan(inner).join(scan(meta)),
         Value::Reduced(inner) => scan(inner),
 
-        // Records.
+        // Records. The methods of a reify instance are closures.
         Value::TypeInstance(p) => {
-            if p.get().mutable.is_some() {
+            if p.get().mutable.is_some() || p.get().methods.is_some() {
                 Opaque
             } else {
                 tag(p).join(scan_map(&p.get().fields))
@@ -199,7 +206,7 @@ fn scan(v: &Value) -> Scan {
                 return Opaque;
             }
             match &*p.get().state.lock().unwrap() {
-                LazySeqState::Forced(v) => t.join(scan(v)),
+                LazySeqState::Forced(v) | LazySeqState::Thrown(v) => t.join(scan(v)),
                 LazySeqState::Error(_) => t,
                 LazySeqState::Pending(_) | LazySeqState::Realizing { .. } => Opaque,
             }
@@ -210,7 +217,7 @@ fn scan(v: &Value) -> Scan {
                 return Opaque;
             }
             match &*p.get().state.lock().unwrap() {
-                DelayState::Forced(v) => t.join(scan(v)),
+                DelayState::Forced(v) | DelayState::Thrown(v) => t.join(scan(v)),
                 DelayState::Pending(_) | DelayState::Realizing { .. } => Opaque,
                 DelayState::Error(_) => t,
             }
@@ -557,6 +564,13 @@ pub(crate) fn prepare_definition(
                     p.get().head.clone(),
                     p.get().tail.clone()
                 ]),
+                Value::ChunkedCons(p) => {
+                    children!(p, |p: &cljrs_gc::GcPtr<crate::ChunkedCons>| {
+                        let mut children = p.get().chunk().to_vec();
+                        children.push(p.get().rest().clone());
+                        children
+                    })
+                }
                 Value::Vector(p) => children!(p, |p: &cljrs_gc::GcPtr<crate::PersistentVector>| p
                     .get()
                     .iter()
@@ -670,6 +684,23 @@ pub(crate) fn prepare_definition(
                     tail: copy(p.get().tail.clone(), memo)
                 }
             ),
+            Value::ChunkedCons(p) => {
+                let address = p.get() as *const _ as usize;
+                if let Some(value) = memo.get(&address) {
+                    value.clone()
+                } else {
+                    let items = p
+                        .get()
+                        .chunk()
+                        .iter()
+                        .map(|v| copy(v.clone(), memo))
+                        .collect();
+                    let rest = copy(p.get().rest().clone(), memo);
+                    let value = crate::ChunkedCons::seq(items, rest);
+                    memo.insert(address, value.clone());
+                    value
+                }
+            }
             Value::List(p) => collection!(
                 p,
                 Value::List,

@@ -10,6 +10,7 @@ use crate::env::error::EvalResult;
 use crate::mode::{ExecutionMode, TierState};
 use cljrs_gc::{GcConfig, GcPtr};
 use cljrs_reader::Form;
+use cljrs_value::value::DatatypeKind;
 use cljrs_value::{CljxFn, Keyword, Namespace, ReferClojureFilter, Value, Var};
 // ── RequireSpec / RequireRefer ─────────────────────────────────────────────────
 
@@ -19,6 +20,17 @@ pub enum RequireRefer {
     None,
     All,
     Named(Vec<Arc<str>>),
+    /// `use`: every public var, narrowed by the filter.
+    Use(UseFilter),
+}
+
+/// The `:only`, `:exclude` and `:rename` options of a `use` spec.
+#[derive(Debug, Clone, Default)]
+pub struct UseFilter {
+    pub only: Option<Vec<Arc<str>>>,
+    pub exclude: Vec<Arc<str>>,
+    /// `(name in the used namespace, name referred as)`.
+    pub rename: Vec<(Arc<str>, Arc<str>)>,
 }
 
 /// A parsed `require` specification.
@@ -30,6 +42,9 @@ pub struct RequireSpec {
     pub alias: Option<Arc<str>>,
     pub refer: RequireRefer,
 }
+
+/// A type's constructor fields in declaration order, as `(name, mutable?)`.
+pub type TypeFields = Arc<[(Arc<str>, bool)]>;
 
 // ── Frame ─────────────────────────────────────────────────────────────────────
 
@@ -93,6 +108,10 @@ pub struct GlobalEnv {
     /// Signalled whenever a namespace finishes loading (or fails).  A
     /// parking event: a waiting fiber parks, a plain thread blocks.
     pub loading_done: cljrs_value::parking::Event,
+    /// Kind and constructor fields of each `deftype`/`defrecord`, keyed by type
+    /// tag, the fields as `(name, mutable?)`. `new` reads it, so constructing a type does not
+    /// depend on the user-visible `->Name` var.
+    type_fields: RwLock<HashMap<Arc<str>, (DatatypeKind, TypeFields)>>,
     /// Built-in namespace sources embedded in the binary.
     /// Checked by `load_ns` before falling back to source-path search.
     pub builtin_sources: RwLock<HashMap<Arc<str>, &'static str>>,
@@ -188,7 +207,24 @@ pub struct GlobalEnv {
     /// than being tree-walked at startup.
     #[allow(clippy::type_complexity)]
     pub compiled_ns_loaders: RwLock<HashMap<Arc<str>, CompiledNsLoader>>,
+    /// Builds the runtime of a new isolate, installed by the host (the CLI).
+    /// `None` means this runtime may not start isolates from Clojure; see
+    /// [`IsolateFactory`].
+    isolate_factory: RwLock<Option<IsolateFactory>>,
 }
+
+/// Builds a runtime equivalent to the one it is installed on, for a new
+/// isolate (see `spawn-isolate` in `cljrs-async`).
+///
+/// It is called on the new isolate's own OS thread, inside that thread's
+/// Tokio `LocalSet`, and returns a fully initialised `GlobalEnv` (stdlib,
+/// async, source paths) or a message saying why it could not.  A `GlobalEnv`
+/// holds heap pointers and never crosses threads, so a new isolate cannot
+/// reuse its parent's; the factory is the only thing the two share.  A host
+/// that wants child isolates to spawn isolates too installs the factory on
+/// the runtime it returns.  A runtime with no factory refuses to spawn, which
+/// is how a sandboxing host keeps guest code on one metered isolate.
+pub type IsolateFactory = Arc<dyn Fn() -> Result<Arc<GlobalEnv>, String> + Send + Sync>;
 
 /// Loader callback for an AOT-compiled namespace (see
 /// `GlobalEnv::compiled_ns_loaders`).  Given the global env, it loads the
@@ -239,12 +275,14 @@ impl GlobalEnv {
             loading: Mutex::new(HashMap::new()),
             loading_done: cljrs_value::parking::Event::default(),
             builtin_sources: RwLock::new(HashMap::new()),
+            type_fields: RwLock::new(HashMap::new()),
             gc_config: RwLock::new(None),
             execution_mode,
             callback_dispatch: crate::env::callback::invoke_in_host,
             tier_state: AtomicU8::new(TierState::TreeWalk as u8),
             tiers: crate::tiered::tiers::Tiers::new(id),
             async_rt: RwLock::new(None),
+            isolate_factory: RwLock::new(None),
             version_cache: Mutex::new(HashMap::new()),
             deps_config: RwLock::new(None),
             verify_commit_signatures: AtomicBool::new(false),
@@ -264,6 +302,21 @@ impl GlobalEnv {
     /// Replace the source path list.
     pub fn set_source_paths(&self, paths: Vec<std::path::PathBuf>) {
         *self.source_paths.write().unwrap() = paths;
+    }
+
+    /// Record the kind and constructor fields of the type tagged `tag`,
+    /// replacing those of an earlier definition.
+    pub fn register_type_fields(&self, tag: Arc<str>, kind: DatatypeKind, fields: TypeFields) {
+        self.type_fields
+            .write()
+            .unwrap()
+            .insert(tag, (kind, fields));
+    }
+
+    /// The kind and constructor fields of the type tagged `tag`, if it was
+    /// defined.
+    pub fn type_fields(&self, tag: &str) -> Option<(DatatypeKind, TypeFields)> {
+        self.type_fields.read().unwrap().get(tag).cloned()
     }
 
     /// Register an embedded namespace source (called by cljrs-stdlib at startup).
@@ -311,6 +364,19 @@ impl GlobalEnv {
     /// Get the GC configuration, if one has been set.
     pub fn gc_config(&self) -> Option<Arc<GcConfig>> {
         self.gc_config.read().unwrap().clone()
+    }
+
+    /// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+    pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)> {
+        let map = self.namespaces.read().unwrap();
+        let Some(ns) = map.get(ns_name) else {
+            return Vec::new();
+        };
+        let aliases = ns.get().aliases.lock().unwrap();
+        aliases
+            .iter()
+            .map(|(a, n)| (a.clone(), n.clone()))
+            .collect()
     }
 
     /// Resolve a short alias to a full namespace name in `current_ns`.
@@ -721,6 +787,56 @@ impl GlobalEnv {
         }
     }
 
+    /// Refer `src_ns`'s public vars into `dst_ns` for `use`, narrowed by
+    /// `filter`. A name `dst_ns` interns itself is left alone. Naming a var in
+    /// `:only` that `src_ns` does not publish is an error.
+    pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String> {
+        let map = self.namespaces.read().unwrap();
+        let (Some(src), Some(dst)) = (map.get(src_ns).cloned(), map.get(dst_ns).cloned()) else {
+            return Ok(());
+        };
+        drop(map);
+        if src_ns == dst_ns {
+            return Ok(());
+        }
+        let selected: Vec<(Arc<str>, GcPtr<Var>)> = {
+            let src_interns = src.get().interns.lock().unwrap();
+            match &filter.only {
+                Some(names) => names
+                    .iter()
+                    .map(|name| match src_interns.get(name) {
+                        None => Err(format!("use :only: {name} does not exist in {src_ns}")),
+                        Some(var) if Self::var_is_private(var.get()) => {
+                            Err(format!("use :only: {name} is not public in {src_ns}"))
+                        }
+                        Some(var) => Ok((name.clone(), var.clone())),
+                    })
+                    .collect::<Result<_, _>>()?,
+                None => src_interns
+                    .iter()
+                    .filter(|(_, var)| !Self::var_is_private(var.get()))
+                    .map(|(name, var)| (name.clone(), var.clone()))
+                    .collect(),
+            }
+        };
+        let dst_interns = dst.get().interns.lock().unwrap();
+        let mut dst_refers = dst.get().refers.lock().unwrap();
+        for (name, var) in selected {
+            if filter.exclude.contains(&name) {
+                continue;
+            }
+            let local = filter
+                .rename
+                .iter()
+                .find(|(from, _)| *from == name)
+                .map_or(name, |(_, to)| to.clone());
+            if !dst_interns.contains_key(&local) {
+                dst_refers.insert(local, var);
+            }
+        }
+        Ok(())
+    }
+
     /// Register `alias` → `full_ns` in `current_ns`'s alias table.
     pub fn add_alias(&self, current_ns: &str, alias: &str, full_ns: &str) {
         let ns_ptr = self.get_or_create_ns(current_ns);
@@ -813,6 +929,53 @@ impl GlobalEnv {
         }
     }
 
+    /// [`call_cljrs_fn`](Self::call_cljrs_fn), handing over ownership of the
+    /// argument vector.
+    ///
+    /// The caller keeps no copy of the arguments, so once the callee has bound
+    /// its parameters the call frame is the only owner: a parameter the body
+    /// stops using (e.g. a consumed lazy-sequence head replaced by `recur`)
+    /// becomes collectable. Paths that cannot take ownership fall back to the
+    /// borrowing call while keeping `args` rooted.
+    #[inline(always)]
+    pub fn call_cljrs_fn_owned(
+        &self,
+        func: &CljxFn,
+        args: Vec<Value>,
+        env: &mut Env,
+    ) -> EvalResult {
+        match self.execution_mode {
+            ExecutionMode::TreeWalk => crate::interp::apply::call_cljrs_fn_owned(func, args, env),
+            ExecutionMode::Tiered | ExecutionMode::TieredNoJit => {
+                crate::tiered::apply::call_cljrs_fn_owned(func, args, env)
+            }
+            ExecutionMode::NoGcTransaction => {
+                let _args_root = crate::env::gc_roots::root_values(&args);
+                crate::env::depth::call_cljrs_fn(func, &args, env)
+            }
+        }
+    }
+
+    /// Call `func`'s variadic arity with `args` already in its compiled
+    /// shape, `(fixed…, rest)`: `rest` is bound as the rest parameter as it
+    /// is, so a lazy seq stays unrealized.
+    pub fn call_cljrs_fn_packed(
+        &self,
+        func: &CljxFn,
+        args: Vec<Value>,
+        env: &mut Env,
+    ) -> EvalResult {
+        match self.execution_mode {
+            ExecutionMode::TreeWalk => crate::interp::apply::call_cljrs_fn_packed(func, args, env),
+            ExecutionMode::Tiered | ExecutionMode::TieredNoJit => {
+                crate::tiered::apply::call_cljrs_fn_packed(func, args, env)
+            }
+            ExecutionMode::NoGcTransaction => {
+                crate::env::depth::call_cljrs_fn_packed(func, args, env)
+            }
+        }
+    }
+
     /// Notify the active tier that a new `fn*` was defined.
     ///
     /// In a tiered runtime with IR enabled this eagerly lowers the function
@@ -836,6 +999,17 @@ impl GlobalEnv {
     /// Return the async runtime, if one has been registered.
     pub fn async_runtime(&self) -> Option<Arc<dyn AsyncRuntime>> {
         self.async_rt.read().unwrap().clone()
+    }
+
+    /// Install the factory that builds the runtime of each isolate spawned
+    /// from this one, replacing any earlier factory.
+    pub fn set_isolate_factory(&self, factory: IsolateFactory) {
+        *self.isolate_factory.write().unwrap() = Some(factory);
+    }
+
+    /// The installed isolate factory, if this runtime may spawn isolates.
+    pub fn isolate_factory(&self) -> Option<IsolateFactory> {
+        self.isolate_factory.read().unwrap().clone()
     }
 
     /// Return `(source_file, git_repo_root)` for the named namespace, if
@@ -1214,6 +1388,13 @@ impl Env {
     pub fn call_cljrs_fn(&mut self, func: &CljxFn, args: &[Value]) -> EvalResult {
         let globals = self.globals.clone();
         globals.call_cljrs_fn(func, args, self)
+    }
+
+    /// See [`GlobalEnv::call_cljrs_fn_owned`].
+    #[inline(always)]
+    pub fn call_cljrs_fn_owned(&mut self, func: &CljxFn, args: Vec<Value>) -> EvalResult {
+        let globals = self.globals.clone();
+        globals.call_cljrs_fn_owned(func, args, self)
     }
 
     #[inline(always)]

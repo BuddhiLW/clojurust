@@ -1,12 +1,14 @@
 //! Macro expansion pipeline.
 
-use crate::builtins::form::{form_to_value, resolve_auto_forms};
+use crate::builtins::form::{expand_anon_fn, form_to_value, resolve_auto_forms};
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_types::span::Span;
 use cljrs_value::{Symbol, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::env::dynamics;
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
 
@@ -39,6 +41,114 @@ pub fn macroexpand_1(form: &Form, env: &mut Env) -> EvalResult<Form> {
     with_expansion_reads(|| macroexpand_1_in(form, env, Locals::Frames))
 }
 
+// ── Constructor sugar ─────────────────────────────────────────────────────────
+
+/// Rewrite the constructor spellings of a call, shared by every tier:
+///
+/// - `(Name. args…)` becomes `(clojure.core/new Name args…)`, unless `Name.`
+///   is itself a local or a var;
+/// - a class-style type name, `my.ns.Name`, in either spelling becomes the
+///   symbol `my.ns/Name` that resolves to the type.
+///
+/// This is the evaluators' entry point: an unknown type is still rewritten, so
+/// that it is reported as one.
+pub fn rewrite_constructor(head: &Form, args: &[Form], env: &Env) -> Option<(Form, Vec<Form>)> {
+    rewrite_constructor_in(head, args, env, Locals::Frames, false)
+}
+
+/// [`rewrite_constructor`] for a call that stands inside `locals`. With
+/// `known_type_only`, `Name.` is rewritten only when `Name` already names a
+/// type: expansion ahead of evaluation (IR, AOT) cannot see a `Name.` var that
+/// will be defined later.
+fn rewrite_constructor_in(
+    head: &Form,
+    args: &[Form],
+    env: &Env,
+    locals: Locals,
+    known_type_only: bool,
+) -> Option<(Form, Vec<Form>)> {
+    let FormKind::Symbol(name) = &head.kind else {
+        return None;
+    };
+    if name == "new" || name == "clojure.core/new" {
+        let first = args.first()?;
+        let FormKind::Symbol(class) = &first.kind else {
+            return None;
+        };
+        let mut args = args.to_vec();
+        args[0].kind = FormKind::Symbol(class_name_var(env, class, locals)?);
+        return Some((head.clone(), args));
+    }
+
+    let class = name.strip_suffix('.')?;
+    if class.is_empty()
+        || class.ends_with('.')
+        || class.starts_with('.')
+        || locals.binds(name, env)
+        || lookup_symbol(env, name).is_some()
+    {
+        return None;
+    }
+    let resolved = class_name_var(env, class, locals);
+    if known_type_only
+        && resolved.is_none()
+        && !crate::interp::eval::is_jvm_class_name(class)
+        && !matches!(lookup_symbol(env, class), Some(Value::Symbol(_)))
+    {
+        return None;
+    }
+    let mut new_args = Vec::with_capacity(args.len() + 1);
+    new_args.push(Form::new(
+        FormKind::Symbol(resolved.unwrap_or_else(|| class.to_string())),
+        head.span.clone(),
+    ));
+    new_args.extend_from_slice(args);
+    let new_head = Form::new(
+        FormKind::Symbol("clojure.core/new".to_string()),
+        head.span.clone(),
+    );
+    Some((new_head, new_args))
+}
+
+fn lookup_symbol(env: &Env, sym: &str) -> Option<Value> {
+    let parsed = Symbol::parse(sym);
+    let ns = env.resolve_ns_or_current(parsed.namespace.as_deref());
+    env.globals.lookup_in_ns(&ns, parsed.name.as_ref())
+}
+
+/// `my.ns/Name` for a class-style type name `my.ns.Name` (with `_` also read
+/// as `-`, the JVM's package spelling) that does not resolve as written.
+fn class_name_var(env: &Env, class: &str, locals: Locals) -> Option<String> {
+    if class.contains('/') || locals.binds(class, env) || lookup_symbol(env, class).is_some() {
+        return None;
+    }
+    let (pkg, name) = class.rsplit_once('.')?;
+    [pkg.to_string(), pkg.replace('_', "-")]
+        .into_iter()
+        .find(|ns| {
+            let tag = format!("{ns}.{name}");
+            matches!(
+                env.globals.lookup_in_ns(ns, name),
+                Some(Value::Symbol(s)) if s.get().full_name() == tag
+            )
+        })
+        .map(|ns| format!("{ns}/{name}"))
+}
+
+/// The expansion of constructor sugar at the head of `form`, if it has any.
+fn expand_constructor(form: &Form, env: &Env, locals: Locals) -> Option<Form> {
+    let FormKind::List(parts) = &form.kind else {
+        return None;
+    };
+    let (head, args) = parts.split_first()?;
+    let (head, args) = rewrite_constructor_in(head, args, env, locals, true)?;
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(head);
+    parts.extend(args);
+    Some(Form::new(FormKind::List(parts), form.span.clone()))
+}
+
+/// Expand a form one step.  Returns the same form if it is not a macro call.
 fn macroexpand_1_in(form: &Form, env: &mut Env, locals: Locals) -> EvalResult<Form> {
     // Only expand list forms whose head is a macro symbol.
     if let FormKind::List(parts) = &form.kind
@@ -108,11 +218,14 @@ fn macroexpand_1_in(form: &Form, env: &mut Env, locals: Locals) -> EvalResult<Fo
         args.push(form_val);
         args.push(env_val);
         args.extend(arg_vals);
-        let expanded = crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?;
+        let expanded = {
+            let _ns = bind_use_site_ns(env);
+            crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?
+        };
         let dummy = Span::new(Arc::new("<macro>".to_string()), 0, 0, 1, 1);
         return value_to_form(&expanded, dummy);
     }
-    Ok(form.clone())
+    Ok(expand_constructor(form, env, locals).unwrap_or_else(|| form.clone()))
 }
 
 /// Fully expand a form until the head is no longer a macro.
@@ -132,7 +245,7 @@ fn macroexpand_in(form: &Form, env: &mut Env, locals: Locals) -> EvalResult<Form
             FormKind::List(parts)
                 if matches!(parts.first().map(|f| &f.kind), Some(FormKind::Symbol(s)) if resolve_macro(s, env, locals).is_some())
         );
-        if !is_macro_call {
+        if !is_macro_call && expand_constructor(&current, env, locals).is_none() {
             return Ok(current);
         }
 
@@ -170,6 +283,12 @@ fn expand_all(form: &Form, env: &mut Env, scope: &mut Vec<Arc<str>>) -> EvalResu
 
     let span = expanded.span.clone();
     let kind = match &expanded.kind {
+        // Reader anonymous functions must become fn* before IR/AOT lowering.
+        // Recurse into the expansion so macros in its body are expanded too;
+        // quote boundaries are preserved by the ordinary walk below.
+        FormKind::AnonFn(body) => {
+            return expand_all(&expand_anon_fn(body, span), env, scope);
+        }
         FormKind::List(parts) if !parts.is_empty() => {
             // Check if the head is a special form that shouldn't be walked.
             let head_name = match &parts[0].kind {
@@ -406,6 +525,29 @@ impl Locals<'_> {
     }
 }
 
+/// Binds `*ns*` to the namespace of the code being expanded, for as long as the
+/// returned guard lives.
+///
+/// The two differ when a function body is expanded while its caller's
+/// namespace is current. A macro that resolves symbols must see the namespace
+/// the call is written in, as at compile time on the JVM. This holds even when
+/// `*ns*` is thread-bound, by an outer expansion or by a `binding` around the
+/// call of the enclosing function: the expansion is cached, so it must not
+/// depend on who ran it first. `eval` under a `binding` is unaffected, since it
+/// takes `env.current_ns` from `*ns*`.
+pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
+    let var = env.globals.lookup_var("clojure.core", "*ns*")?;
+    match dynamics::deref_var(&var) {
+        Some(Value::Namespace(ns)) if ns.get().name != env.current_ns => {}
+        _ => return None,
+    }
+    let ns = env.globals.get_or_create_ns(&env.current_ns);
+    Some(dynamics::push_frame(HashMap::from([(
+        dynamics::var_key_of(&var),
+        Value::Namespace(ns),
+    )])))
+}
+
 /// If `sym` resolves to a macro in the current env, return its CljxFn.
 fn resolve_macro(sym: &str, env: &Env, locals: Locals) -> Option<cljrs_value::CljxFn> {
     let parsed = Symbol::parse(sym);
@@ -520,14 +662,20 @@ pub fn value_to_form(val: &Value, span: Span) -> EvalResult<Form> {
                 span,
             );
         }
-        Value::Cons(c) => {
+        Value::Cons(_) | Value::ChunkedCons(_) => {
             let mut items: Vec<Form> = Vec::new();
-            let mut cur = Value::Cons(c.clone());
+            let mut cur = val.clone();
             loop {
                 match cur {
                     Value::Cons(cell) => {
                         items.push(value_to_form(&cell.get().head, span.clone())?);
                         cur = cell.get().tail.clone();
+                    }
+                    Value::ChunkedCons(cell) => {
+                        for v in cell.get().chunk() {
+                            items.push(value_to_form(v, span.clone())?);
+                        }
+                        cur = cell.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         cur = ls

@@ -1,11 +1,12 @@
 //! Extended apply routines, tries IR evaluation and falls back to tree-walking.
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::env::env::Env;
 use crate::env::error::EvalResult;
 use crate::interp::apply::select_arity;
 use cljrs_gc::GcPtr;
-use cljrs_value::{CljxFn, PersistentList, Value};
+use cljrs_value::{CljxFn, Value};
 
 static EAGER_LOWER_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -38,7 +39,48 @@ pub(crate) fn eager_lower_enabled() -> bool {
 }
 
 pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalResult {
-    let arity = select_arity(f, args.len())?;
+    match try_compiled(f, Cow::Borrowed(args), false, caller_env) {
+        Ok(result) => result,
+        Err(args) => crate::interp::apply::call_cljrs_fn(f, &args, caller_env),
+    }
+}
+
+/// [`call_cljrs_fn`] taking ownership of `args`.
+/// The tree walker and cached IR interpreter can release argument roots
+/// after importing them into their own frames.
+pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    match try_compiled(f, Cow::Owned(args), false, caller_env) {
+        Ok(result) => result,
+        Err(args) => crate::interp::apply::call_cljrs_fn_owned(f, args.into_owned(), caller_env),
+    }
+}
+
+/// Call `f`'s variadic arity with `args` as `(fixed…, rest)`: every tier binds
+/// the last value as the rest parameter without realizing it.
+pub fn call_cljrs_fn_packed(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    match try_compiled(f, Cow::Owned(args), true, caller_env) {
+        Ok(result) => result,
+        Err(args) => crate::interp::apply::call_cljrs_fn_packed(f, args.into_owned(), caller_env),
+    }
+}
+
+/// Dispatch to an available compiled tier, or return the arguments for tree walking.
+fn try_compiled<'a>(
+    f: &CljxFn,
+    args: Cow<'a, [Value]>,
+    packed: bool,
+    caller_env: &mut Env,
+) -> Result<EvalResult, Cow<'a, [Value]>> {
+    let args_root = crate::env::gc_roots::root_values(&args);
+    let selected = if packed {
+        crate::interp::apply::variadic_arity(f)
+    } else {
+        select_arity(f, args.len())
+    };
+    let arity = match selected {
+        Ok(arity) => arity,
+        Err(e) => return Ok(Err(e)),
+    };
 
     if !f.is_macro {
         let arity_id = arity.ir_arity_id;
@@ -49,21 +91,42 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
         if caller_env.globals.tier_state().jit_enabled()
             && let Some((fn_ptr, epoch)) = caller_env.globals.jit().get_native_fn(arity_id)
         {
-            return call_jit_native(f, fn_ptr, epoch, arity, args, caller_env);
+            return Ok(call_jit_native(
+                f, fn_ptr, epoch, arity, &args, packed, caller_env,
+            ));
         }
 
         // 2. IR interpreter (also bumps invocation counter).
-        if let Some(result) = try_ir_path(f, arity, args, caller_env) {
-            return result;
+        if let Some((ir, liveness)) = prepare_ir(f, arity, &args, caller_env) {
+            if liveness.is_some() {
+                drop(args_root);
+                return Ok(execute_ir(
+                    f,
+                    arity,
+                    &ir,
+                    args,
+                    packed,
+                    caller_env,
+                    liveness.as_deref(),
+                ));
+            }
+            return Ok(execute_ir(
+                f,
+                arity,
+                &ir,
+                Cow::Borrowed(&args),
+                packed,
+                caller_env,
+                None,
+            ));
         }
 
         // 3. No IR yet — count the tree-walked call; crossing the warm
         //    threshold requests background lowering (Phase 10.7).
         maybe_request_lowering(f, arity_id, caller_env);
     }
-
-    // 4. Tree-walking interpreter.
-    crate::interp::apply::call_cljrs_fn(f, args, caller_env)
+    drop(args_root);
+    Err(args)
 }
 
 // Thread-local guard to prevent recursive IR lowering.
@@ -74,20 +137,17 @@ thread_local! {
 }
 cljrs_gc::mutator_slot!("cljrs-runtime/IR_LOWERING_ACTIVE", cell IR_LOWERING_ACTIVE: bool);
 
-/// Attempt to execute via the IR interpreter.
-/// Returns `None` if IR is not available (not cached, lowering failed, etc.).
-/// Returns `Some(result)` if IR execution was attempted.
-///
-/// Only executes IR that is already cached — published by the background
+/// Select and profile an IR interpreter call. The IR must already be cached,
+/// either published by the background
 /// lowering worker once the function crossed the warm threshold (Phase 10.7),
 /// eagerly lowered at definition time (`CLJRS_EAGER_LOWER`), or loaded from a
 /// pre-built bundle.
-fn try_ir_path(
+fn prepare_ir(
     f: &CljxFn,
     arity: &cljrs_value::CljxFnArity,
     args: &[Value],
     caller_env: &mut Env,
-) -> Option<EvalResult> {
+) -> Option<crate::tiered::ir_cache::AnalyzedIr> {
     let arity_id = arity.ir_arity_id;
 
     // Cross-defn invalidation: if a defn this arity's lowering specialized
@@ -107,7 +167,7 @@ fn try_ir_path(
     }
 
     // Only use IR if already cached.
-    let ir_func = caller_env.globals.ir_cache().get(arity_id)?;
+    let (ir_func, liveness) = caller_env.globals.ir_cache().get_with_liveness(arity_id)?;
 
     // Async IR functions fall back to tree-walking.
     if ir_func.is_async {
@@ -128,7 +188,7 @@ fn try_ir_path(
         .jit()
         .record_call(arity_id, Arc::clone(&ir_func), profile_args);
 
-    Some(execute_ir(f, arity, &ir_func, args, caller_env))
+    Some((ir_func, liveness))
 }
 
 /// Whether all IR functionality is disabled (`CLJRS_NO_IR`).  Cached: the
@@ -150,7 +210,7 @@ fn maybe_request_lowering(f: &CljxFn, arity_id: u64, caller_env: &mut Env) {
     // un-lowerable (or expansion unsafe), so skip before touching counters.
     //
     // - Inside a lowering/expansion already: don't recurse.
-    // - Async fns: the IR interpreter refuses them (`try_ir_path`), so
+    // - Async fns: the IR interpreter refuses them, so
     //   lowering would be wasted work.
     // - Capturing closures: lowering cannot see captures (every reference
     //   would mis-resolve as a global), same restriction as eager lowering.
@@ -250,6 +310,11 @@ fn request_background_lower(f: &CljxFn, caller_env: &mut Env) {
     caller_env.current_ns = saved_ns;
     let arity_ids: Vec<u64> = arities.iter().map(|a| a.arity_id).collect();
 
+    let registration_generation = f
+        .name
+        .as_deref()
+        .and_then(|name| current_binding_generation(f, name, caller_env));
+
     let accepted =
         crate::tiered::lower_worker::enqueue(crate::tiered::lower_worker::LowerRequest {
             tiers: caller_env.globals.tiers().handle(),
@@ -257,6 +322,7 @@ fn request_background_lower(f: &CljxFn, caller_env: &mut Env) {
             ns: f.defining_ns.clone(),
             is_async: f.is_async,
             core_shadows,
+            registration_generation,
             arities,
         });
     if accepted {
@@ -266,14 +332,57 @@ fn request_background_lower(f: &CljxFn, caller_env: &mut Env) {
     }
 }
 
+/// If `f` is the current root binding of its var `defining_ns/name`, return
+/// the cross-defn registry's binding generation for that name; otherwise
+/// `None`.
+///
+/// A retained old fn (`(def old leaf)` then `(defn leaf …)`) keeps its name
+/// and namespace, so without this check warming it up would publish the old
+/// body as the implementation of the *current* `leaf`, and later consumers
+/// would inline it (issue #505).
+///
+/// The generation is sampled *before* the binding is checked: a rebind
+/// landing in between bumps it, so the worker's
+/// `register_defn_if_current` rejects the stale registration.
+fn current_binding_generation(f: &CljxFn, name: &str, caller_env: &Env) -> Option<u64> {
+    // The rebind hook is what bumps generations; it must be live before we
+    // sample one, or a rebind racing this call would go unnoticed.
+    crate::tiered::defn_registry::install_invalidation_hook();
+    let generation = crate::tiered::defn_registry::binding_generation(&f.defining_ns, name);
+    let var = caller_env.globals.lookup_var(&f.defining_ns, name)?;
+    let Some(Value::Fn(bound)) = var.get().deref() else {
+        return None;
+    };
+    let bound = bound.get();
+    // Arity ids are process-unique per `fn*` evaluation, so they identify the
+    // function (copies such as `with-meta` share them, and share the body).
+    let same = bound.arities.len() == f.arities.len()
+        && bound
+            .arities
+            .iter()
+            .zip(f.arities.iter())
+            .all(|(a, b)| a.ir_arity_id == b.ir_arity_id);
+    same.then_some(generation)
+}
+
 /// Execute an IR function with the given arguments.
 fn execute_ir(
     f: &CljxFn,
     arity: &cljrs_value::CljxFnArity,
     ir_func: &cljrs_ir::IrFunction,
-    args: &[Value],
+    args: Cow<'_, [Value]>,
+    packed: bool,
     caller_env: &mut Env,
+    liveness: Option<&cljrs_ir::liveness::Liveness>,
 ) -> EvalResult {
+    let args_root = crate::env::gc_roots::root_values(&args);
+    let jit_enabled = caller_env.globals.tier_state().jit_enabled();
+    let handoff = liveness.is_some() && !jit_enabled && matches!(args, Cow::Owned(_));
+    let retirement = liveness.map(|liveness| crate::tiered::ir_interp::CallRetirement {
+        liveness,
+        setup_frame: cljrs_gc::push_alloc_frame(),
+        handoff,
+    });
     let _caller_root = crate::env::gc_roots::push_env_root(caller_env);
     let mut env = Env::with_closure(caller_env.globals.clone(), &f.defining_ns, f);
 
@@ -296,43 +405,58 @@ fn execute_ir(
     // prologue binds those names as IR registers, and re-binding them in the
     // env would evaluate every `:or` default a second time (destructuring
     // defaults are eager, so a side-effecting one would fire twice per call).
-    crate::interp::apply::bind_fn_params_positional(arity, args, &mut env)?;
-
-    // Push eval context so IR closures (which use with_eval_context) can
-    // call back into the interpreter.
-    crate::env::callback::push_eval_context(&env);
+    if liveness.is_none() {
+        crate::interp::apply::bind_fn_params_positional_packed(arity, &args, packed, &mut env)?;
+    }
 
     // Build IR args: positional params map 1:1, but the rest param (if any)
     // must receive a list of the remaining args, not individual values.
-    let ir_args = if arity.rest_param.is_some() {
-        let n = arity.params.len();
-        let mut ir_args = args[..n.min(args.len())].to_vec();
-        let rest_items: Vec<Value> = args[n.min(args.len())..].to_vec();
-        let rest_val = if rest_items.is_empty() {
-            Value::Nil
-        } else {
-            Value::List(GcPtr::new(PersistentList::from_iter(rest_items)))
-        };
-        ir_args.push(rest_val);
+    let ir_args = if arity.rest_param.is_some() && !packed {
+        let n = arity.params.len().min(args.len());
+        let mut ir_args = args[..n].to_vec();
+        ir_args.push(crate::interp::apply::pack_rest(&args[n..]));
+        drop(args_root);
+        drop(args);
         ir_args
     } else {
-        args.to_vec()
+        drop(args_root);
+        args.into_owned()
     };
 
-    // OSR (Phase 10.4) is enabled here — this path has a stable arity
-    // identity, so a hot loop inside a single call can promote to native
-    // code mid-run.
-    let result = crate::tiered::ir_interp::interpret_ir_with_osr(
+    if let Some(liveness) = liveness {
+        // LoadLocal reads named bindings outside SSA, including from a
+        // region subfunction that shares this environment.
+        for (name, value) in arity.params.iter().chain(&arity.rest_param).zip(&ir_args) {
+            if liveness.local_reads.contains(name) {
+                env.bind(name.clone(), value.clone());
+            }
+        }
+    }
+    let _env_root = crate::env::gc_roots::push_env_root(&env);
+    let _context = crate::env::callback::scoped_eval_context(&env);
+
+    let result = crate::tiered::ir_interp::interpret_cached_ir(
         ir_func,
         ir_args,
         &caller_env.globals,
         &f.defining_ns,
         &mut env,
-        Some(arity.ir_arity_id),
+        jit_enabled.then_some(arity.ir_arity_id),
+        retirement,
     );
-
-    crate::env::callback::pop_eval_context();
-    env.pop_frame();
+    if liveness.is_some() {
+        match &result {
+            // A result may refer to a setup allocation such as a variadic
+            // argument list. Preserve the legacy return contract for calls
+            // without an owned handoff.
+            Ok(value) if !handoff => cljrs_gc::retain_in_alloc_frame(value),
+            // A throw can unwind through callbacks before reaching its catch.
+            Err(crate::env::error::EvalError::Thrown(value)) => {
+                cljrs_gc::retain_in_alloc_frame(value);
+            }
+            _ => {}
+        }
+    }
     result
 }
 
@@ -353,6 +477,7 @@ fn call_jit_native(
     epoch: u64,
     arity: &cljrs_value::CljxFnArity,
     args: &[Value],
+    packed: bool,
     caller_env: &mut Env,
 ) -> EvalResult {
     // Register this native frame's code epoch so code unloading cannot free the
@@ -376,17 +501,10 @@ fn call_jit_native(
     // Build the argument list the native code expects.  Fixed arities pass args
     // through unchanged; variadic arities pack the trailing args into the rest
     // list so the native arg count matches the compiled signature.
-    let call_args: Vec<Value> = if arity.rest_param.is_some() {
-        let n = arity.params.len();
-        let split = n.min(args.len());
+    let call_args: Vec<Value> = if arity.rest_param.is_some() && !packed {
+        let split = arity.params.len().min(args.len());
         let mut v = args[..split].to_vec();
-        let rest_items = &args[split..];
-        let rest_val = if rest_items.is_empty() {
-            Value::Nil
-        } else {
-            Value::List(GcPtr::new(PersistentList::from_iter(rest_items.to_vec())))
-        };
-        v.push(rest_val);
+        v.push(crate::interp::apply::pack_rest(&args[split..]));
         v
     } else {
         args.to_vec()
@@ -415,8 +533,23 @@ fn call_jit_native(
     // recompile is published.
     if caller_env.globals.jit().is_deopt_result(result_ptr) {
         caller_env.globals.jit().record_deopt(arity.ir_arity_id);
-        if let Some(ir_func) = caller_env.globals.ir_cache().get(arity.ir_arity_id) {
-            return execute_ir(f, arity, &ir_func, args, caller_env);
+        if let Some((ir, liveness)) = caller_env
+            .globals
+            .ir_cache()
+            .get_with_liveness(arity.ir_arity_id)
+        {
+            return execute_ir(
+                f,
+                arity,
+                &ir,
+                Cow::Borrowed(args),
+                packed,
+                caller_env,
+                liveness.as_deref(),
+            );
+        }
+        if packed {
+            return crate::interp::apply::call_cljrs_fn_packed(f, args.to_vec(), caller_env);
         }
         return crate::interp::apply::call_cljrs_fn(f, args, caller_env);
     }

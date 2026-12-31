@@ -8,11 +8,13 @@
 
 pub mod apply;
 pub mod arity;
+mod capture;
 pub mod core_alias;
 pub mod destructure;
 pub mod eval;
 pub mod host_methods;
 pub mod macros;
+mod method_impl;
 mod reify;
 pub mod special;
 pub mod syntax_quote;

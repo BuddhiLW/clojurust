@@ -7,6 +7,7 @@ use crate::builtins::array_list::{
 use crate::builtins::bitops::{
     builtin_bit_and_not, builtin_bit_clear, builtin_bit_flip, builtin_bit_set, builtin_bit_test,
 };
+use crate::builtins::chunk;
 use crate::builtins::new::{builtin_exception_dot, builtin_new};
 use crate::builtins::process::{builtin_exit, builtin_read_line};
 use crate::builtins::regex::{
@@ -471,6 +472,7 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
     ("sorted-set?", "Returns true if x is a sorted set."),
     ("list?", "Returns true if x is a PersistentList."),
     ("array?", "Returns true if x is a native array."),
+    ("bytes?", "Returns true if x is a byte array."),
     (
         "record?",
         "Returns true if x is a defrecord instance (false for deftype/reify).",
@@ -1083,8 +1085,10 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "reset!",
         "Sets the value of atom to newval, without regard to the current value.",
     ),
-    // "swap!" is redefined in bootstrap.cljrs (in terms of reset!/deref) and
-    // carries its own docstring there, superseding this native's.
+    (
+        "swap!",
+        "Atomically swaps the value of atom to be (apply f current-value args). Retries f if the value changes before commit.",
+    ),
     (
         "compare-and-set!",
         "Atomically sets the value of atom to newval if and only if the current value is identical to oldval.",
@@ -1215,6 +1219,13 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
     (
         "tap>",
         "Sends val to any registered tap functions asynchronously; returns true.",
+    ),
+    // Namespaces
+    (
+        "use",
+        "Loads each namespace and refers its public vars into the current one. \
+         Takes the specs of (ns ... (:use ...)): :only, :exclude, :rename, :as \
+         and prefix lists.",
     ),
     // Interop
     (
@@ -1372,6 +1383,22 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("rseq", Arity::Fixed(1), builtin_rseq),
         ("first", Arity::Fixed(1), builtin_first),
         ("rest", Arity::Fixed(1), builtin_rest),
+        (
+            "chunked-seq?",
+            Arity::Fixed(1),
+            chunk::builtin_chunked_seq_q,
+        ),
+        ("chunk-first", Arity::Fixed(1), chunk::builtin_chunk_first),
+        ("chunk-rest", Arity::Fixed(1), chunk::builtin_chunk_rest),
+        ("chunk-cons", Arity::Fixed(2), chunk::builtin_chunk_cons),
+        ("long-range*", Arity::Fixed(3), chunk::builtin_long_range),
+        ("chunk-map*", Arity::Fixed(3), chunk::builtin_chunk_map),
+        (
+            "chunk-filter*",
+            Arity::Fixed(3),
+            chunk::builtin_chunk_filter,
+        ),
+        ("chunk-keep*", Arity::Fixed(3), chunk::builtin_chunk_keep),
         ("next", Arity::Fixed(1), builtin_next),
         ("cons", Arity::Fixed(2), builtin_cons),
         ("nth", Arity::Variadic { min: 2 }, builtin_nth),
@@ -1383,11 +1410,15 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("contains?", Arity::Fixed(2), builtin_contains_q),
         ("merge", Arity::Variadic { min: 0 }, builtin_merge),
         ("into", Arity::Variadic { min: 2 }, builtin_into),
-        ("reduce", Arity::Variadic { min: 2 }, builtin_reduce),
         ("empty", Arity::Fixed(1), builtin_empty),
         ("vec", Arity::Fixed(1), builtin_vec),
         ("object-array", Arity::Fixed(1), builtin_object_array),
         ("array?", Arity::Fixed(1), builtin_array_q),
+        (
+            "bytes?",
+            Arity::Fixed(1),
+            crate::builtins::predicates::builtin_bytes_q,
+        ),
         ("to-array", Arity::Fixed(1), builtin_to_array),
         ("to-array-2d", Arity::Fixed(1), builtin_to_array_2d),
         ("into-array", Arity::Variadic { min: 1 }, builtin_into_array),
@@ -1727,11 +1758,6 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
             builtin_make_type_instance_mut,
         ),
         (
-            "make-reify-instance",
-            Arity::Fixed(2),
-            builtin_make_reify_instance,
-        ),
-        (
             "make-record-instance",
             Arity::Fixed(2),
             crate::builtins::records::make_record_instance,
@@ -1845,6 +1871,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         // interop
         ("new", Arity::Variadic { min: 1 }, builtin_new),
+        ("use", Arity::Variadic { min: 1 }, builtin_use),
         (
             "Exception.",
             Arity::Variadic { min: 1 },
@@ -1864,7 +1891,16 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
     ];
 
     let docs = [BUILTIN_DOCS, EXPERIMENTAL_DOCS].concat();
-    intern_builtins(globals, ns, fns, &docs);
+    let natives = fns
+        .into_iter()
+        .map(|(name, arity, func)| NativeFn::new(name, arity, func))
+        // Natives that may retire the argument slots they consume.
+        .chain([NativeFn::consuming(
+            "reduce",
+            Arity::Variadic { min: 2 },
+            builtin_reduce,
+        )]);
+    intern_natives(globals, ns, natives, &docs);
 
     // Math constants.
     globals.intern(
@@ -1883,11 +1919,25 @@ fn intern_builtins(
     fns: Vec<(&str, Arity, fn(&[Value]) -> ValueResult<Value>)>,
     docs: &[(&str, &str)],
 ) {
+    let natives = fns
+        .into_iter()
+        .map(|(name, arity, func)| NativeFn::new(name, arity, func));
+    intern_natives(globals, ns, natives, docs);
+}
+
+/// Intern native functions into `ns`, attaching the `:doc` meta named in
+/// `docs` (the last entry wins for a repeated name).
+fn intern_natives(
+    globals: &Arc<GlobalEnv>,
+    ns: &str,
+    natives: impl IntoIterator<Item = NativeFn>,
+    docs: &[(&str, &str)],
+) {
     let docs: HashMap<&str, &str> = docs.iter().copied().collect();
-    for (name, arity, func) in fns {
-        let nf = NativeFn::new(name, arity, func);
-        let var = globals.intern(ns, Arc::from(name), Value::NativeFunction(GcPtr::new(nf)));
-        if let Some(doc) = docs.get(name) {
+    for nf in natives {
+        let name = nf.name.clone();
+        let var = globals.intern(ns, name.clone(), Value::NativeFunction(GcPtr::new(nf)));
+        if let Some(doc) = docs.get(&*name) {
             var.get().set_meta(Value::Map(MapValue::empty().assoc(
                 Value::keyword(Keyword::parse("doc")),
                 Value::string((*doc).to_string()),
@@ -1940,6 +1990,37 @@ pub fn register_experimental(globals: &Arc<GlobalEnv>, ns: &str) {
 // Bootstrap Clojure source defining higher-order functions.
 pub const BOOTSTRAP_SOURCE: &str = include_str!("bootstrap.cljrs");
 pub const CLOJURE_TEST_SOURCE: &str = include_str!("clojure_test.cljrs");
+
+/// Intern the native helpers that the embedded `clojure.test` sources call.
+/// Must run before either source is evaluated.
+pub fn register_clojure_test_natives(globals: &Arc<GlobalEnv>) {
+    const NAME: &str = "-catch-matches?";
+    let helper = NativeFn::new(NAME, Arity::Fixed(2), builtin_catch_matches_q);
+    globals.intern(
+        "clojure.test",
+        Arc::from(NAME),
+        Value::NativeFunction(GcPtr::new(helper)),
+    );
+}
+
+/// `(clojure.test/-catch-matches? class value)` — would `(catch class e …)`
+/// handle `value`? `thrown?` asks this rather than relying on a typed `catch`,
+/// so that every execution tier applies the one rule.
+fn builtin_catch_matches_q(args: &[Value]) -> ValueResult<Value> {
+    let class = match args[0].unwrap_meta() {
+        Value::Symbol(s) => s.get().full_name(),
+        Value::Keyword(k) => k.get().name.to_string(),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "class name",
+                got: other.type_name().to_string(),
+            });
+        }
+    };
+    Ok(Value::Bool(crate::interp::special::catch_type_matches(
+        &class, &args[1],
+    )))
+}
 // Clojure source for the experimental namespace (see `EXPERIMENTAL_NS`).
 pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 
@@ -1951,6 +2032,9 @@ pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 /// on first access, which is fine since they are already fully in memory.
 struct ValueIter {
     current: Value,
+    /// Position in `current`'s chunk, so that a chunked seq is walked without
+    /// allocating a view per element.
+    index: usize,
     error: Option<ValueError>,
 }
 
@@ -1958,6 +2042,7 @@ impl ValueIter {
     fn new(v: Value) -> Self {
         ValueIter {
             current: v,
+            index: 0,
             error: None,
         }
     }
@@ -1995,6 +2080,10 @@ impl Iterator for ValueIter {
                         // `value_to_seq`, for the evaluator) turns back into
                         // the typed error.
                         Err(ValueError::Cancelled) => cljrs_value::parking::resume_cancelled(),
+                        #[cfg(panic = "unwind")]
+                        Err(ValueError::GasExhausted) => {
+                            cljrs_value::realization::resume_exhausted()
+                        }
                         Err(error) => {
                             self.error = Some(error);
                             self.current = Value::Nil;
@@ -2006,6 +2095,16 @@ impl Iterator for ValueIter {
                     let cell = c.get();
                     let head = cell.head.clone();
                     self.current = cell.tail.clone();
+                    return Some(head);
+                }
+                Value::ChunkedCons(c) => {
+                    let cell = c.get();
+                    let head = cell.chunk()[self.index].clone();
+                    self.index += 1;
+                    if self.index == cell.chunk().len() {
+                        self.index = 0;
+                        self.current = cell.rest().clone();
+                    }
                     return Some(head);
                 }
                 Value::List(l) => {
@@ -2169,6 +2268,7 @@ pub fn is_seqable(v: &Value) -> bool {
         v.unwrap_meta(),
         Value::Nil
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::List(_)
             | Value::Vector(_)
             | Value::Set(_)
@@ -2199,7 +2299,7 @@ fn builtin_seqable_q(args: &[Value]) -> ValueResult<Value> {
 
 // ── Helper: value to sequence vector (eager — use only when random access is needed) ──
 
-pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
+pub fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
     if !is_seqable(v) {
         return Err(ValueError::WrongType {
             expected: "seqable",
@@ -2219,7 +2319,7 @@ pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
     })?
 }
 
-fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
+pub fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
     match v {
         Value::Long(n) => Ok(*n as f64),
         Value::Double(f) => Ok(*f),
@@ -2526,6 +2626,9 @@ fn builtin_sub_quote(args: &[Value]) -> ValueResult<Value> {
         NumCat::Double if !args.is_empty() => builtin_sub(args),
         NumCat::Long if !args.is_empty() => {
             let mut sum = numeric_as_bigint(&args[0])?;
+            if args.len() == 1 {
+                sum = -sum;
+            }
             for v in args[1..].iter() {
                 sum -= numeric_as_bigint(v)?;
             }
@@ -2607,17 +2710,23 @@ pub fn builtin_mul(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_div(args: &[Value]) -> ValueResult<Value> {
-    if args.is_empty() {
-        return Err(ValueError::ArityError {
-            name: "/".into(),
-            expected: "1+".into(),
-            got: 0,
-        });
-    }
-    if args.len() == 1 {
-        // (/ x) => 1/x — produce a ratio for integers
-        return builtin_div(&[Value::Long(1), args[0].clone()]);
+/// Core `/` semantics shared by the evaluator, IR interpreter and native bridge.
+pub fn builtin_div(args: &[Value]) -> ValueResult<Value> {
+    match args {
+        [] => {
+            return Err(ValueError::ArityError {
+                name: "/".into(),
+                expected: "1+".into(),
+                got: 0,
+            });
+        }
+        [arg] => return builtin_div(&[Value::Long(1), arg.clone()]),
+        // Only an exact quotient that fits in a Long can skip ratio arithmetic.
+        // checked_rem also excludes a zero divisor and Long::MIN / -1.
+        [Value::Long(a), Value::Long(b)] if a.checked_rem(*b) == Some(0) => {
+            return Ok(Value::Long(a / b));
+        }
+        _ => {}
     }
     let cat = widest_category(args)?;
     match cat {
@@ -2749,7 +2858,16 @@ pub fn builtin_mod(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("mod by zero".into()));
             }
-            Ok(Value::Long(((a % b) + b) % b))
+            // Floor the truncated remainder.  `r + b` cannot overflow because
+            // the two have opposite signs, and `wrapping_rem` answers 0 for
+            // `Long/MIN_VALUE` by -1.
+            let r = a.wrapping_rem(b);
+            let floored = if r != 0 && (r < 0) != (b < 0) {
+                r + b
+            } else {
+                r
+            };
+            Ok(Value::Long(floored))
         }
     }
 }
@@ -2805,7 +2923,7 @@ fn builtin_rem(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("rem by zero".into()));
             }
-            Ok(Value::Long(a % b))
+            Ok(Value::Long(a.wrapping_rem(b)))
         }
     }
 }
@@ -2857,7 +2975,8 @@ fn builtin_quot(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("quot by zero".into()));
             }
-            Ok(Value::Long(a / b))
+            // As in Clojure, `Long/MIN_VALUE` by -1 wraps rather than traps.
+            Ok(Value::Long(a.wrapping_div(b)))
         }
     }
 }
@@ -3138,6 +3257,10 @@ fn bigdec_to_ratio(bigdec: BigDecimal) -> ValueResult<Value> {
 // ── Comparison ────────────────────────────────────────────────────────────────
 
 fn builtin_eq(args: &[Value]) -> ValueResult<Value> {
+    crate::env::gas::with_native_work(|| builtin_eq_work(args))?
+}
+
+fn builtin_eq_work(args: &[Value]) -> ValueResult<Value> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
     }
@@ -3281,7 +3404,7 @@ pub fn builtin_identical(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_compare(args: &[Value]) -> ValueResult<Value> {
-    let ord = value_compare_result(&args[0], &args[1])?;
+    let ord = crate::env::gas::with_native_work(|| value_compare_result(&args[0], &args[1]))??;
     Ok(Value::Long(ord as i64))
 }
 
@@ -3443,7 +3566,7 @@ fn builtin_ifn_q(args: &[Value]) -> ValueResult<Value> {
 fn builtin_seq_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
         args[0].unwrap_meta(),
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_)
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
     )))
 }
 
@@ -3484,14 +3607,7 @@ fn builtin_case_eq(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(same_numeric_type && args[0] == args[1]))
 }
 fn builtin_map_q(args: &[Value]) -> ValueResult<Value> {
-    // A `defrecord` is a map: its generated class implements IPersistentMap.
-    // A `deftype` or `reify` instance is not, however map-shaped its field
-    // table happens to be internally.
-    Ok(Value::Bool(match args[0].unwrap_meta() {
-        Value::Map(_) => true,
-        Value::TypeInstance(ti) => ti.get().kind.is_record(),
-        _ => false,
-    }))
+    Ok(Value::Bool(crate::builtins::records::is_map(&args[0])))
 }
 fn builtin_vector_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
@@ -3541,7 +3657,8 @@ fn builtin_empty_q(args: &[Value]) -> ValueResult<Value> {
             let realized = s.get().try_realize()?;
             return builtin_empty_q(&[realized]);
         }
-        Value::Cons(c) => matches!(c.get().head, Value::Nil),
+        // A cons cell always has a head, even when that head is nil.
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
         Value::Queue(q) => q.get().count() == 0,
         _ => {
             return Err(ValueError::WrongType {
@@ -3727,15 +3844,15 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                 Value::List(GcPtr::new(PersistentList::cons(v.clone(), tail_clone)))
             }
             Value::Vector(vec) => Value::Vector(GcPtr::new(vec.get().conj(v.clone()))),
-            Value::Set(s) => Value::Set(s.conj(v.clone())),
+            Value::Set(s) => Value::Set(s.try_conj(v.clone())?),
             Value::Map(m) => {
                 // v can be a [key val] pair or another map.
                 match v.unwrap_meta() {
                     Value::Map(other) => {
                         let mut merged = m;
-                        other.for_each(|k, val| {
-                            merged = merged.assoc(k.clone(), val.clone());
-                        });
+                        for (k, val) in other.iter() {
+                            merged = merged.try_assoc(k.clone(), val.clone())?;
+                        }
                         Value::Map(merged)
                     }
                     Value::Vector(_) => {
@@ -3760,7 +3877,7 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                                 "conj on map requires [key val] pairs".into(),
                             ));
                         }
-                        Value::Map(m.assoc(k, val))
+                        Value::Map(m.try_assoc(k, val)?)
                     }
                     _ => {
                         return Err(ValueError::WrongType {
@@ -3771,10 +3888,12 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                 }
             }
             // Conj onto lazy seq / cons: prepend like a list.
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: v.clone(),
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: v.clone(),
+                    tail: result,
+                }))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(v.clone()))),
             _ => {
                 return Err(ValueError::WrongType {
@@ -3813,12 +3932,8 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
         for pair in args[1..].chunks(2) {
             fields = fields.assoc(pair[0].clone(), pair[1].clone());
         }
-        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(TypeInstance {
-            type_tag: ti.get().type_tag.clone(),
-            fields,
-            mutable: ti.get().mutable.clone(),
-            kind: ti.get().kind,
-        }))));
+        let updated = ti.get().with_fields(fields)?;
+        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(updated))));
     }
     let mut result = match coll {
         Value::Nil => MapValue::empty(),
@@ -3848,7 +3963,7 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
         }
     };
     for pair in args[1..].chunks(2) {
-        result = result.assoc(pair[0].clone(), pair[1].clone());
+        result = result.try_assoc(pair[0].clone(), pair[1].clone())?;
     }
     Ok(apply_meta(Value::Map(result)))
 }
@@ -4071,7 +4186,7 @@ fn builtin_get_in(args: &[Value]) -> ValueResult<Value> {
 fn builtin_count(args: &[Value]) -> ValueResult<Value> {
     let v = args[0].unwrap_meta();
     match v {
-        Value::LazySeq(_) | Value::Cons(_) => {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
             // Walk and count elements lazily (linear time, no Vec alloc).
             let mut iter = ValueIter::new(v.clone());
             let n = iter.by_ref().count();
@@ -4151,7 +4266,7 @@ fn builtin_rseq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     // Iteratively unwrap lazy seqs to avoid stack overflow.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4159,7 +4274,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
         val = realized;
     }
     match &val {
-        Value::Cons(_) => Ok(val), // cons is always non-empty
+        Value::Cons(_) | Value::ChunkedCons(_) => Ok(val), // cons is always non-empty
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => {
             if l.get().is_empty() {
@@ -4168,13 +4283,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
                 Ok(val)
             }
         }
-        Value::Vector(v) => {
-            if v.get().is_empty() {
-                Ok(Value::Nil)
-            } else {
-                Ok(cons_from_iter(v.get().iter().cloned()))
-            }
-        }
+        Value::Vector(v) => Ok(chunk::vector_seq(v)),
         Value::Map(m) => {
             if m.count() == 0 {
                 return Ok(Value::Nil);
@@ -4299,13 +4408,15 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_first(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_first(&[v])
-        }
+pub(crate) fn builtin_first(args: &[Value]) -> ValueResult<Value> {
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => Ok(c.get().head.clone()),
+        Value::ChunkedCons(c) => Ok(c.get().head().clone()),
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => Ok(l.get().first().cloned().unwrap_or(Value::Nil)),
         Value::Vector(v) => Ok(v.get().nth(0).cloned().unwrap_or(Value::Nil)),
@@ -4339,12 +4450,13 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_rest(&[v])
-        }
+pub(crate) fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => {
             // Return the tail directly; it may be another LazySeq, Cons, List, or Nil.
             match &c.get().tail {
@@ -4352,11 +4464,19 @@ fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
                 tail => Ok(tail.clone()),
             }
         }
+        Value::ChunkedCons(c) => match c.get().tail() {
+            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
+            tail => Ok(tail),
+        },
         Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
         Value::List(l) => {
             // rest() returns Arc<PersistentList>; clone the pointed-to list.
             Ok(Value::List(GcPtr::new((*l.get().rest()).clone())))
         }
+        Value::Vector(v) if v.get().is_empty() => {
+            Ok(Value::List(GcPtr::new(PersistentList::empty())))
+        }
+        Value::Vector(v) => builtin_rest(&[chunk::vector_seq(v)]),
         // Everything else that can be walked is walked the same way: drop one
         // element and hand back a list. The arms above earn their place by
         // being cheaper (List) or by preserving laziness (LazySeq, Cons); the
@@ -4382,10 +4502,12 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
     let head = args[0].clone();
     match &args[1] {
         // Lazy tails produce a CljxCons to preserve laziness.
-        Value::LazySeq(_) | Value::Cons(_) => Ok(Value::Cons(GcPtr::new(CljxCons {
-            head,
-            tail: args[1].clone(),
-        }))),
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+            Ok(Value::Cons(GcPtr::new(CljxCons {
+                head,
+                tail: args[1].clone(),
+            })))
+        }
         Value::Nil => {
             let new_list = PersistentList::cons(head, Arc::new(PersistentList::empty()));
             Ok(Value::List(GcPtr::new(new_list)))
@@ -4418,25 +4540,34 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
             let new_list = PersistentList::cons(head, Arc::new(tail));
             Ok(Value::List(GcPtr::new(new_list)))
         }
-        v => Err(ValueError::WrongType {
-            expected: "seq",
-            got: v.type_name().to_string(),
-        }),
+        Value::WithMeta(inner, _) => builtin_cons(&[head, inner.as_ref().clone()]),
+        // Arrays, queues and records.
+        other => {
+            let tail = PersistentList::from_iter(value_to_seq(other)?);
+            let new_list = PersistentList::cons(head, Arc::new(tail));
+            Ok(Value::List(GcPtr::new(new_list)))
+        }
     }
 }
 
 fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
-    let raw = numeric_as_i64(&args[1])?;
-    let default = args.get(2).cloned();
-    if matches!(args[0].unwrap_meta(), Value::Nil) {
-        return Ok(default.unwrap_or(Value::Nil));
+    nth(&args[0], &args[1], args.get(2))
+}
+
+/// Core `nth` semantics for two arguments or an explicit not-found default.
+pub fn nth(coll: &Value, index: &Value, default: Option<&Value>) -> ValueResult<Value> {
+    let raw = numeric_as_i64(index)?;
+    let original = coll;
+    let coll = coll.unwrap_meta();
+    if matches!(coll, Value::Nil) {
+        return Ok(default.cloned().unwrap_or(Value::Nil));
     }
     // A negative index is always out of range.  Handle it before the `as usize`
     // cast so the seq paths below don't walk a (possibly infinite) lazy seq up
     // to usize::MAX.  Matches Clojure: throw, or return the not-found default.
     if raw < 0 {
         return match default {
-            Some(d) => Ok(d),
+            Some(d) => Ok(d.clone()),
             None => Err(ValueError::IndexOutOfBounds {
                 idx: raw as usize,
                 count: 0,
@@ -4444,33 +4575,26 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
         };
     }
     let idx = raw as usize;
-    match &args[0].unwrap_meta() {
-        Value::LazySeq(_) | Value::Cons(_) => {
-            let mut iter = ValueIter::new(args[0].clone());
+    match coll {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+            let mut iter = ValueIter::new(coll.clone());
             let result = iter.nth(idx);
             if let Some(err) = iter.take_error() {
                 return Err(err);
             }
-            nth_or_not_found(result, default.as_ref(), idx, idx + 1)
+            nth_or_not_found(result, default, idx, idx + 1)
         }
         Value::List(l) => nth_or_not_found(
             l.get().iter().nth(idx).cloned(),
-            default.as_ref(),
+            default,
             idx,
             l.get().count(),
         ),
         Value::Vector(v) => {
-            if idx >= v.get().count() && default.is_none() {
-                Err(ValueError::IndexOutOfBounds {
-                    idx,
-                    count: v.get().count(),
-                })
-            } else {
-                Ok(v.get().nth(idx).cloned().or(default).unwrap_or(Value::Nil))
-            }
+            nth_or_not_found(v.get().nth(idx).cloned(), default, idx, v.get().count())
         }
         Value::TransientVector(v) => {
-            nth_or_not_found(v.get().get(idx), default.as_ref(), idx, v.get().count())
+            nth_or_not_found(v.get().get(idx), default, idx, v.get().count())
         }
         Value::Matcher(m) => {
             let capture = m
@@ -4482,11 +4606,11 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
                 Some(group) => Value::string(group.clone()),
                 None => Value::Nil,
             });
-            nth_or_not_found(result, default.as_ref(), idx, count)
+            nth_or_not_found(result, default, idx, count)
         }
         Value::Str(s) => nth_or_not_found(
             s.get().chars().nth(idx).map(Value::Char),
-            default.as_ref(),
+            default,
             idx,
             s.get().chars().count(),
         ),
@@ -4505,15 +4629,21 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
         | Value::FloatArray(_)
         | Value::DoubleArray(_)
         | Value::BooleanArray(_)
-        | Value::CharArray(_)) => nth_walked(value_to_seq(coll)?, idx, default),
-        Value::Nil => Ok(default.unwrap_or(Value::Nil)),
-        // A deftype implementing clojure.lang.Indexed.
+        | Value::CharArray(_)) => nth_walked(value_to_seq(coll)?, idx, default.cloned()),
+        Value::Nil => Ok(default.cloned().unwrap_or(Value::Nil)),
+        // A deftype implementing clojure.lang.Indexed. Its method receives the
+        // collection as the caller passed it (metadata included), the index,
+        // and the not-found default when one was given.
         Value::TypeInstance(ti) => {
-            match crate::interp::host_methods::lookup_in_context(&ti.get().type_tag, "nth") {
-                Some(f) => crate::env::callback::invoke(&f, args.to_vec()),
+            match crate::interp::host_methods::lookup_in_context(ti.get(), "nth") {
+                Some(f) => {
+                    let mut call_args = vec![original.clone(), index.clone()];
+                    call_args.extend(default.cloned());
+                    crate::env::callback::invoke(&f, call_args)
+                }
                 None => Err(ValueError::WrongType {
                     expected: "sequential",
-                    got: args[0].type_name().to_string(),
+                    got: original.type_name().to_string(),
                 }),
             }
         }
@@ -4653,6 +4783,13 @@ impl Thunk for ConcatThunk {
                 _ => {}
             }
 
+            // A chunked head contributes its whole chunk, so that `concat`
+            // preserves chunking.
+            if let Value::ChunkedCons(c) = &head {
+                colls[0] = c.get().rest().clone();
+                return Ok(c.get().with_rest(concat_lazy(colls)));
+            }
+
             let (first, rest) = concat_first_rest(&head)?;
             match first {
                 Some(f) => {
@@ -4685,6 +4822,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
 
     Ok(match val {
         Value::Nil => (None, Value::Nil),
+        Value::ChunkedCons(c) => (Some(c.get().head().clone()), c.get().tail()),
         Value::Cons(c) => {
             let c = c.get();
             (Some(c.head.clone()), c.tail.clone())
@@ -4758,7 +4896,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
                 }
             }
         }
-        _ => (None, Value::Nil),
+        _ => return concat_first_rest(&builtin_seq(std::slice::from_ref(val))?),
     })
 }
 
@@ -4780,6 +4918,7 @@ fn builtin_keys(args: &[Value]) -> ValueResult<Value> {
         | Value::Str(_)
         | Value::LazySeq(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::ObjectArray(_)
         | Value::BooleanArray(_)
         | Value::ShortArray(_)
@@ -4888,19 +5027,13 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
         )));
         // Apply xform to conj
         let xf_rf = crate::env::callback::invoke(xform, vec![conj_rf])?;
-        // Reduce over from with xf_rf
-        let mut acc = to.clone();
+        // The transformed reducer exists only in this Rust local, which is
+        // not a GC root; realizing a lazy `from` can collect between steps
+        // (#420), so root it across the fold and the completion call.
+        let _xf_rf_root = crate::env::gc_roots::root_value(&xf_rf);
         let mut iter = ValueIter::new(from.clone());
-        for item in iter.by_ref() {
-            acc = crate::env::callback::invoke(&xf_rf, vec![acc, item])?;
-            if let Value::Reduced(inner) = acc {
-                acc = (*inner).clone();
-                break;
-            }
-        }
-        if let Some(err) = iter.take_error() {
-            return Err(err);
-        }
+        // `reduce_from` keeps the accumulator in a rooted, stable box.
+        let mut acc = reduce_from(&xf_rf, to.clone(), &mut iter)?;
         // Call completion arity
         acc = crate::env::callback::invoke(&xf_rf, vec![acc])?;
         if let Value::Reduced(inner) = acc {
@@ -4919,18 +5052,20 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
                 Value::List(GcPtr::new(PersistentList::cons(item, tail)))
             }
             Value::Vector(v) => Value::Vector(GcPtr::new(v.get().conj(item))),
-            Value::Set(s) => Value::Set(s.conj(item)),
+            Value::Set(s) => Value::Set(s.try_conj(item)?),
             Value::Map(m) => {
                 let pair = value_to_seq(&item)?;
                 if pair.len() != 2 {
                     return Err(ValueError::Other("into map requires [k v] pairs".into()));
                 }
-                Value::Map(m.assoc(pair[0].clone(), pair[1].clone()))
+                Value::Map(m.try_assoc(pair[0].clone(), pair[1].clone())?)
             }
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: item,
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: item,
+                    tail: result,
+                }))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(item))),
             other => {
                 return Err(ValueError::WrongType {
@@ -4949,38 +5084,80 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
     })
 }
 
-fn builtin_reduce(args: &[Value]) -> ValueResult<Value> {
+/// `(reduce f coll)` / `(reduce f init coll)`.
+///
+/// Registered with [`NativeFn::consuming`]: when the caller owns the argument
+/// buffer, the collection (and init) slots are retired so the caller's frame
+/// does not pin the head of a lazy sequence while it is consumed (#538). The
+/// cursor then lives in a [`RootedValueIter`], the only reference to the
+/// unconsumed remainder.
+fn builtin_reduce(args: &mut [Value]) -> ValueResult<Value> {
+    let coll_idx = match args.len() {
+        2 | 3 => args.len() - 1,
+        n => {
+            return Err(ValueError::Other(format!(
+                "reduce requires 2 or 3 args, got {n}"
+            )));
+        }
+    };
+    if !is_seqable(&args[coll_idx]) {
+        return Err(ValueError::WrongType {
+            expected: "seqable",
+            got: args[coll_idx].type_name().to_string(),
+        });
+    }
+    // No GC safepoint runs between taking a slot and rooting its new home.
+    let mut iter = RootedValueIter::new(std::mem::replace(&mut args[coll_idx], Value::Nil));
+    if coll_idx == 2 {
+        let init = std::mem::replace(&mut args[1], Value::Nil);
+        return reduce_from(&args[0], init, &mut iter);
+    }
     let f = &args[0];
-    match args.len() {
-        2 => {
-            // (reduce f coll) — no init value
-            if !is_seqable(&args[1]) {
-                return Err(ValueError::WrongType {
-                    expected: "seqable",
-                    got: args[1].type_name().to_string(),
-                });
-            }
-            let mut iter = ValueIter::new(args[1].clone());
-            let Some(first) = iter.next() else {
-                // empty coll: call (f) for init
-                return crate::env::callback::invoke(f, vec![]);
-            };
-            reduce_from(f, first, &mut iter)
+    let Some(first) = iter.next() else {
+        if let Some(err) = iter.take_error() {
+            return Err(err);
         }
-        3 => {
-            // (reduce f init coll)
-            if !is_seqable(&args[2]) {
-                return Err(ValueError::WrongType {
-                    expected: "seqable",
-                    got: args[2].type_name().to_string(),
-                });
-            }
-            let mut iter = ValueIter::new(args[2].clone());
-            reduce_from(f, args[1].clone(), &mut iter)
-        }
-        n => Err(ValueError::Other(format!(
-            "reduce requires 2 or 3 args, got {n}"
-        ))),
+        // empty coll: call (f) for init
+        return crate::env::callback::invoke(f, vec![]);
+    };
+    reduce_from(f, first, &mut iter)
+}
+
+/// A [`ValueIter`] whose cursor is a GC root.
+///
+/// `ValueIter` roots its cursor only while realizing a `LazySeq`; between
+/// steps it relies on someone else (usually the caller's argument slot)
+/// holding the sequence head. A consumer that retires that slot must root the
+/// cursor itself. The iterator is boxed so the rooted slot never moves, and
+/// the root is declared first so it is released before the box is freed.
+struct RootedValueIter {
+    _root: crate::env::gc_roots::ValueRootGuard<'static>,
+    iter: Box<ValueIter>,
+}
+
+impl RootedValueIter {
+    fn new(coll: Value) -> Self {
+        let iter = Box::new(ValueIter::new(coll));
+        // SAFETY: the cursor lives in the box this struct owns; the box is
+        // never moved out of or reallocated, the cursor is only overwritten in
+        // place, and `_root` is declared first so it drops before the box.
+        let _root = unsafe {
+            crate::env::gc_roots::root_values_unchecked(std::slice::from_ref(&iter.current))
+        };
+        RootedValueIter { _root, iter }
+    }
+}
+
+impl std::ops::Deref for RootedValueIter {
+    type Target = ValueIter;
+    fn deref(&self) -> &ValueIter {
+        &self.iter
+    }
+}
+
+impl std::ops::DerefMut for RootedValueIter {
+    fn deref_mut(&mut self) -> &mut ValueIter {
+        &mut self.iter
     }
 }
 
@@ -4989,21 +5166,33 @@ fn builtin_reduce(args: &[Value]) -> ValueResult<Value> {
 /// The accumulator is held in a box rooted for the whole fold: advancing a
 /// lazy `iter` runs code with GC safepoints while nothing else refers to it.
 /// The box is never moved from, so the root always points at a live `Value`.
+///
+/// Each step runs in its own allocation frame and calls `f` through
+/// [`invoke_owned`](crate::env::callback::invoke_owned): the step's result
+/// goes straight into the rooted box, so the per-step temporaries (and
+/// earlier accumulators) are not pinned until the whole fold returns. The
+/// final value is rooted in the caller's frame like any native's result.
 fn reduce_from(f: &Value, init: Value, iter: &mut ValueIter) -> ValueResult<Value> {
     let mut acc = Box::new(init);
     // SAFETY: the box is neither moved nor freed before the guard drops at the
     // end of this function; the fold only overwrites the value in place.
     let _acc_root =
         unsafe { crate::env::gc_roots::root_values_unchecked(std::slice::from_ref(&*acc)) };
-    for item in iter.by_ref() {
-        *acc = crate::env::callback::invoke(f, vec![(*acc).clone(), item])?;
+    loop {
+        let _step_frame = cljrs_gc::push_alloc_frame();
+        // `item` is rooted by this step's frame or by the cell it came from
+        // until `invoke_owned` roots its arguments.
+        let Some(item) = iter.next() else { break };
+        *acc = crate::env::callback::invoke_owned(f, vec![(*acc).clone(), item])?;
         if let Value::Reduced(inner) = &*acc {
-            return Ok((**inner).clone());
+            *acc = (**inner).clone();
+            break;
         }
     }
     if let Some(err) = iter.take_error() {
         return Err(err);
     }
+    cljrs_gc::retain_in_alloc_frame(&*acc);
     Ok((*acc).clone())
 }
 
@@ -5699,6 +5888,7 @@ fn builtin_set_fn(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::Vector(_)
             | Value::Str(_)
             | Value::Nil
@@ -6029,6 +6219,7 @@ fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
     match v {
         Value::Nil => Ok(None),
         Value::LazySeq(ls) => seq_first_rest(&ls.get().try_realize()?),
+        Value::ChunkedCons(c) => Ok(Some((c.get().head().clone(), c.get().tail()))),
         Value::Cons(c) => {
             let cell = c.get();
             Ok(Some((cell.head.clone(), cell.tail.clone())))
@@ -6112,6 +6303,7 @@ fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
                     | Value::List(_)
                     | Value::Set(_)
                     | Value::Cons(_)
+                    | Value::ChunkedCons(_)
                     | Value::LazySeq(_)
                     | Value::Nil
             ) {
@@ -6185,7 +6377,12 @@ fn builtin_shuffle(args: &[Value]) -> ValueResult<Value> {
     let mut rng = rand::rng();
     match &args[0] {
         // Collections, but not maps.
-        Value::List(_) | Value::Vector(_) | Value::Set(_) | Value::LazySeq(_) | Value::Cons(_) => {
+        Value::List(_)
+        | Value::Vector(_)
+        | Value::Set(_)
+        | Value::LazySeq(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_) => {
             let mut items = value_to_seq(&args[0])?;
             items.shuffle(&mut rng);
             Ok(Value::Vector(GcPtr::new(PersistentVector::from_iter(
@@ -6211,6 +6408,7 @@ fn builtin_queue(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::ObjectArray(_)
             | Value::BooleanArray(_)
             | Value::ByteArray(_)
@@ -6238,8 +6436,8 @@ fn builtin_queue(args: &[Value]) -> ValueResult<Value> {
 // ── Atoms ─────────────────────────────────────────────────────────────────────
 
 fn builtin_atom(args: &[Value]) -> ValueResult<Value> {
-    // Actual option parsing (meta/validator) is handled in apply.rs handle_atom_call.
-    // This fallback is only hit by direct Value-level calls (e.g. tests via apply).
+    // Option parsing (meta/validator) lives in `interp::apply::eval_atom`;
+    // `apply_value` routes calls with options there, so this only sees `(atom x)`.
     Ok(Value::Atom(GcPtr::new_isolated(Atom::new(args[0].clone()))))
 }
 
@@ -6589,7 +6787,7 @@ fn builtin_type(args: &[Value]) -> ValueResult<Value> {
 
 fn builtin_hash(args: &[Value]) -> ValueResult<Value> {
     use cljrs_value::ClojureHash;
-    Ok(Value::Long(args[0].clojure_hash() as i64))
+    crate::env::gas::with_native_work(|| Value::Long(args[0].clojure_hash() as i64))
 }
 
 fn builtin_name(args: &[Value]) -> ValueResult<Value> {
@@ -7492,6 +7690,8 @@ fn builtin_intern_sentinel(_args: &[Value]) -> ValueResult<Value> {
 fn builtin_not_empty(args: &[Value]) -> ValueResult<Value> {
     let is_empty = match &args[0] {
         Value::Nil => true,
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
+        Value::LazySeq(_) => builtin_seq(args)? == Value::Nil,
         Value::List(l) => l.get().is_empty(),
         Value::Vector(v) => v.get().is_empty(),
         Value::Map(m) => m.count() == 0,
@@ -7638,15 +7838,27 @@ fn builtin_ceil(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ceil()))
 }
 fn builtin_round(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Long(numeric_as_f64(&args[0])?.round() as i64))
+    let x = numeric_as_f64(&args[0])?;
+    let floor = x.floor();
+    Ok(Value::Long(if x - floor >= 0.5 {
+        (floor as i64).saturating_add(1)
+    } else {
+        floor as i64
+    }))
 }
 fn builtin_sqrt(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.sqrt()))
 }
 fn builtin_pow(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Double(
-        numeric_as_f64(&args[0])?.powf(numeric_as_f64(&args[1])?),
-    ))
+    let base = numeric_as_f64(&args[0])?;
+    let exp = numeric_as_f64(&args[1])?;
+    Ok(Value::Double(if exp == 0.0 {
+        1.0
+    } else if (base.abs() == 1.0 && exp.is_infinite()) || (base == 1.0 && exp.is_nan()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    }))
 }
 fn builtin_log(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ln()))
@@ -7738,73 +7950,8 @@ fn builtin_random_sample(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn value_compare_result(a: &Value, b: &Value) -> ValueResult<std::cmp::Ordering> {
-    // Recurses through nested collections without reaching a safepoint.
-    cljrs_value::realization::check_stack();
-    match (a, b) {
-        (Value::Nil, Value::Nil) => Ok(std::cmp::Ordering::Equal),
-        (Value::Nil, _) => Ok(std::cmp::Ordering::Less),
-        (_, Value::Nil) => Ok(std::cmp::Ordering::Greater),
-        (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
-        // All numeric types: cross-type comparison
-        (
-            Value::Long(_)
-            | Value::Double(_)
-            | Value::BigInt(_)
-            | Value::BigDecimal(_)
-            | Value::Ratio(_),
-            Value::Long(_)
-            | Value::Double(_)
-            | Value::BigInt(_)
-            | Value::BigDecimal(_)
-            | Value::Ratio(_),
-        ) => num_compare(a, b),
-        (Value::Str(x), Value::Str(y)) => Ok(x.get().cmp(y.get())),
-        (Value::Char(x), Value::Char(y)) => Ok(x.cmp(y)),
-        (Value::Keyword(x), Value::Keyword(y)) => {
-            // Compare namespace first, then name (matching Clojure)
-            let ns_cmp = match (&x.get().namespace, &y.get().namespace) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp(b),
-            };
-            Ok(ns_cmp.then_with(|| x.get().name.cmp(&y.get().name)))
-        }
-        (Value::Symbol(x), Value::Symbol(y)) => {
-            let ns_cmp = match (&x.get().namespace, &y.get().namespace) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp(b),
-            };
-            Ok(ns_cmp.then_with(|| x.get().name.cmp(&y.get().name)))
-        }
-        (Value::Vector(x), Value::Vector(y)) => {
-            // Lexicographic comparison
-            let x = x.get();
-            let y = y.get();
-            let mut xi = x.iter();
-            let mut yi = y.iter();
-            loop {
-                match (xi.next(), yi.next()) {
-                    (None, None) => return Ok(std::cmp::Ordering::Equal),
-                    (None, Some(_)) => return Ok(std::cmp::Ordering::Less),
-                    (Some(_), None) => return Ok(std::cmp::Ordering::Greater),
-                    (Some(a), Some(b)) => {
-                        let cmp = value_compare_result(a, b)?;
-                        if cmp != std::cmp::Ordering::Equal {
-                            return Ok(cmp);
-                        }
-                    }
-                }
-            }
-        }
-        _ => Err(ValueError::Other(format!(
-            "cannot compare {} to {}",
-            a.type_name(),
-            b.type_name()
-        ))),
-    }
+    // One policy for `compare`, `sort` and sorted-collection keys.
+    cljrs_value::try_compare(a, b)
 }
 
 /// Fallible merge sort — propagates errors from the comparator.
@@ -7852,17 +7999,19 @@ fn builtin_sort(args: &[Value]) -> ValueResult<Value> {
         let comp = args[0].clone();
         let mut items = value_to_seq(&args[1])?;
         merge_sort(&mut items, &|a, b| invoke_compare(&comp, a, b))?;
-        match &args[1] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     } else {
         // (sort coll)
         let mut items = value_to_seq(&args[0])?;
         merge_sort(&mut items, &|a, b| value_compare_result(a, b))?;
-        match &args[0] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     }
 }
@@ -7903,7 +8052,7 @@ fn invoke_compare(comp: &Value, a: &Value, b: &Value) -> ValueResult<std::cmp::O
 }
 
 fn builtin_sorted_set(args: &[Value]) -> ValueResult<Value> {
-    let set = SortedSet::from_iter(args.iter().cloned());
+    let set = SortedSet::try_from_iter(args.iter().cloned())?;
     Ok(Value::Set(SetValue::Sorted(GcPtr::new(set))))
 }
 
@@ -7918,10 +8067,10 @@ fn builtin_sorted_map(args: &[Value]) -> ValueResult<Value> {
     if !args.len().is_multiple_of(2) {
         return Err(ValueError::OddMap { count: args.len() });
     }
-    let sm = cljrs_value::SortedMap::from_pairs(
+    let sm = cljrs_value::SortedMap::try_from_pairs(
         args.chunks(2)
             .map(|pair| (pair[0].clone(), pair[1].clone())),
-    );
+    )?;
     Ok(Value::Map(MapValue::Sorted(GcPtr::new(sm))))
 }
 
@@ -7970,9 +8119,10 @@ fn builtin_sort_by(args: &[Value]) -> ValueResult<Value> {
         return Err(err);
     }
     let sorted: Vec<Value> = indices.into_iter().map(|i| items[i].clone()).collect();
-    match coll {
-        Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-        _ => Ok(cons_from_iter(sorted)),
+    if sorted.is_empty() {
+        Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+    } else {
+        Ok(cons_from_iter(sorted))
     }
 }
 
@@ -8129,9 +8279,13 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    let by_instance = args[1]
+        .instance_methods()
+        .is_some_and(|methods| methods.implements(&proto));
     let tag = type_tag_of(&args[1]);
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(tag.as_ref())))
+    Ok(Value::Bool(
+        by_instance || proto.get().implements_type(&tag),
+    ))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8145,6 +8299,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let type_tag: Arc<str> = match &args[1] {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         Value::Keyword(k) => Arc::from(k.get().name.as_ref()),
@@ -8155,8 +8310,9 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
+    // Direct extensions only, as in Clojure: the Object fallback makes a value
+    // satisfy the protocol, but does not make its type an extender.
+    Ok(Value::Bool(proto.get().is_extended_by(&type_tag)))
 }
 
 /// `(extenders protocol)` — the types that extend `protocol`, as symbols.
@@ -8174,7 +8330,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
 ///
 /// A type extended through `:extend-via-metadata` is deliberately absent: it
 /// never enters `impls`, and the metadata carrier is the value, not the type.
-/// Clojure's `extenders` reports the impls map only, for the same reason.
+/// Clojure's `extenders` reports the impls map only, for the same reason. The
+/// type of a `reify` form is absent too, although `extends?` is true for it.
 fn builtin_extenders(args: &[Value]) -> ValueResult<Value> {
     let proto = match &args[0] {
         Value::Protocol(p) => p.clone(),
@@ -8332,7 +8489,7 @@ fn builtin_prefers(args: &[Value]) -> ValueResult<Value> {
 
 // ── Phase 7 — Concurrency primitives ─────────────────────────────────────────
 
-fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
     match &args[0] {
         Value::Atom(a) => Ok(Value::Bool(
             a.get().compare_and_set(&args[1], args[2].clone()),
@@ -8341,7 +8498,10 @@ fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
             // Lock-free CAS: succeed only if the live value still equals the
             // expected one, by content, at the moment of the atomic store.
             let cur = sa.deref_val();
-            if demote(&cur) != args[1] {
+            // `identical` covers NaN, which is never equal to itself and would
+            // otherwise make every deref/CAS retry loop spin forever.
+            let live = demote(&cur);
+            if live != args[1] && !live.identical(&args[1]) {
                 return Ok(Value::Bool(false));
             }
             let sv = promote(&args[2]).map_err(PromoteError::into_value_error)?;
@@ -8619,6 +8779,7 @@ fn builtin_protocol_fn(args: &[Value]) -> ValueResult<Value> {
 /// Returns nil.
 fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     let type_tag: Arc<str> = match args[0].unwrap_meta() {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         v => {
@@ -8678,10 +8839,30 @@ fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Nil)
 }
 
+/// `(use '[some.ns :only [x]] …)` — `require` plus refer, into the current
+/// namespace.
+fn builtin_use(args: &[Value]) -> ValueResult<Value> {
+    let (globals, current_ns) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("use called outside eval context".into()))?;
+    let mut specs = Vec::new();
+    for arg in args {
+        let span = cljrs_types::span::Span::new(Arc::new("<use>".to_string()), 0, 0, 1, 1);
+        let form = crate::interp::macros::value_to_form(arg, span)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+        specs
+            .extend(crate::interp::special::parse_use_spec_form(&form).map_err(ValueError::Other)?);
+    }
+    for spec in &specs {
+        crate::env::loader::load_ns(globals.clone(), spec, &current_ns)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+    }
+    Ok(Value::Nil)
+}
+
 // ── Records / reify ──────────────────────────────────────────────────────────
 
 /// `(make-type-instance type-tag-str fields-map)` — low-level constructor.
-/// Used by `defrecord` constructors and `reify` implementations.
+/// Used by `deftype` constructors.
 fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
     let type_tag = match &args[0] {
         Value::Str(s) => Arc::from(s.get().as_str()),
@@ -8708,27 +8889,10 @@ fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
         fields,
         mutable: None,
         // `deftype` only; `defrecord` uses make-record-instance and `reify`
-        // uses make-reify-instance, because the three differ in what they accept.
+        // builds its instance in `interp::reify`, because the three differ in
+        // what they accept.
         kind: DatatypeKind::Type,
-    })))
-}
-
-/// `(make-reify-instance type-tag fields-map)` -> a `reify` instance.
-///
-/// Identical in shape to `make-type-instance`; the difference is the KIND it
-/// records, which is what lets `with-meta` accept a `reify` and refuse a
-/// `deftype`. One builtin per datatype form, so the caller states which it
-/// meant instead of the runtime guessing from the gensym'd type tag.
-fn builtin_make_reify_instance(args: &[Value]) -> ValueResult<Value> {
-    let Value::TypeInstance(ti) = builtin_make_type_instance(args)? else {
-        unreachable!("make-type-instance returns a TypeInstance")
-    };
-    let inst = ti.get();
-    Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
-        type_tag: inst.type_tag.clone(),
-        fields: inst.fields.clone(),
-        mutable: None,
-        kind: DatatypeKind::Reify,
+        methods: None,
     })))
 }
 
@@ -8774,6 +8938,7 @@ fn builtin_make_type_instance_mut(args: &[Value]) -> ValueResult<Value> {
         fields,
         mutable: Some(cell),
         kind: DatatypeKind::Type,
+        methods: None,
     })))
 }
 
@@ -8812,7 +8977,10 @@ fn builtin_instance_q(args: &[Value]) -> ValueResult<Value> {
             )
         }
         "clojure.lang.ISeq" | "ISeq" => {
-            matches!(val, Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            matches!(
+                val,
+                Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
+            )
         }
         "java.lang.Number" | "Number" => matches!(
             val,
@@ -9384,6 +9552,41 @@ mod doc_tests {
     use super::*;
     use crate::ExecutionMode;
     use crate::env::env::GlobalEnv;
+
+    #[test]
+    fn java_round_and_pow_edge_cases() {
+        for (input, expected) in [
+            (f64::NAN, 0),
+            (f64::INFINITY, i64::MAX),
+            (f64::NEG_INFINITY, i64::MIN),
+            (0.49999999999999994, 0),
+            (4503599627370497.0, 4503599627370497),
+            (-4.5, -4),
+            (-1.5, -1),
+            (-0.5, 0),
+            (0.5, 1),
+            (1.5, 2),
+        ] {
+            assert_eq!(
+                builtin_round(&[Value::Double(input)]).unwrap(),
+                Value::Long(expected)
+            );
+        }
+        for base in [1.0, -1.0] {
+            for exp in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(
+                    matches!(builtin_pow(&[Value::Double(base), Value::Double(exp)]).unwrap(), Value::Double(x) if x.is_nan())
+                );
+            }
+        }
+        assert!(
+            matches!(builtin_pow(&[Value::Double(1.0), Value::Double(f64::NAN)]).unwrap(), Value::Double(x) if x.is_nan())
+        );
+        assert!(matches!(
+            builtin_pow(&[Value::Double(f64::NAN), Value::Double(0.0)]).unwrap(),
+            Value::Double(1.0)
+        ));
+    }
 
     // `register_all` never calls back into the evaluator, so the mode here
     // only picks which dispatch path an (unreachable) call would take.

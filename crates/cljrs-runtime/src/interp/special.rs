@@ -7,15 +7,18 @@ use crate::builtins::form::{
     expand_pairs, expand_reader_conds, expand_reader_conds_cow, form_to_value, resolve_auto_forms,
     select_reader_cond,
 };
-use crate::env::env::{Env, RequireRefer, RequireSpec};
+use crate::env::env::{Env, RequireRefer, RequireSpec, UseFilter};
 use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval};
+use crate::interp::method_impl::{MethodImpl, binds};
+use crate::interp::reify::eval_reify;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_value::error::ExceptionInfo;
+use cljrs_value::value::DatatypeKind;
 use cljrs_value::{
     CljxFn, CljxFnArity, Keyword, MapValue, Protocol, ProtocolMethod, ReferClojureFilter, TypeHint,
     Value, ValueError,
@@ -23,10 +26,19 @@ use cljrs_value::{
 
 /// Dispatch to the right special-form handler.
 pub fn eval_special(head: &str, args: &[Form], env: &mut Env) -> EvalResult {
+    eval_special_at_site(None, head, args, env)
+}
+
+pub(crate) fn eval_special_at_site(
+    site: Option<&Form>,
+    head: &str,
+    args: &[Form],
+    env: &mut Env,
+) -> EvalResult {
     crate::env::policy::check_special(head)?;
     match head {
         "def" => eval_def(args, env),
-        "fn*" | "fn" => eval_fn(args, env),
+        "fn*" | "fn" => eval_fn_at_site(site, args, env),
         "if" => eval_if(args, env),
         "do" => eval_body(args, env),
         "let*" | "let" => eval_let(args, env),
@@ -200,6 +212,10 @@ pub fn compile_meta_form(meta: &Form, env: &mut Env) -> EvalResult<Value> {
 // ── fn* ───────────────────────────────────────────────────────────────────────
 
 fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
+    eval_fn_at_site(None, args, env)
+}
+
+fn eval_fn_at_site(site: Option<&Form>, args: &[Form], env: &mut Env) -> EvalResult {
     // `:async` may be requested on the first argument, `(fn ^:async [..] ..)`
     // / `(fn ^:async name [..] ..)`, or on the params vector after a name,
     // `(fn name ^:async [..] ..)` (also how `defn name ^:async [..]` arrives).
@@ -234,10 +250,12 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
 
     // A `^hint` on the params vector or on an arity clause is advisory — the
     // structural shape is the form underneath it.
-    let arities = match &rest[0].unmeta().kind {
+    let clauses: Vec<(&Form, &[Form])> = match &rest[0].unmeta().kind {
         FormKind::Vector(_) => {
             // Single arity: (fn* [params] body...)
-            vec![parse_arity(&rest[0], &rest[1..])?]
+            // Resolve auto-keywords in patterns in the defining namespace,
+            // before either the interpreter or IR consumes the parameters.
+            vec![(&rest[0], &rest[1..])]
         }
         FormKind::List(_) => {
             // Multi-arity: (fn* ([params] body...) ...)
@@ -247,7 +265,7 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
                         if forms.is_empty() {
                             return Err(EvalError::Runtime("arity clause requires params".into()));
                         }
-                        parse_arity(&forms[0], &forms[1..])
+                        Ok((&forms[0], &forms[1..]))
                     } else {
                         Err(EvalError::Runtime("expected arity clause (list)".into()))
                     }
@@ -261,8 +279,40 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
         }
     };
 
-    // Capture closed-over locals.
-    let (closed_over_names, closed_over_vals) = env.all_local_bindings();
+    // Re-evaluating a function literal creates fresh closure state, but its
+    // immutable code and pre/post desugaring belong to the source site.
+    let bodies = site.map(|site| {
+        site.expansion.function_bodies(|| {
+            clauses
+                .iter()
+                .map(|(_, body)| desugar_pre_post_conditions(body).into())
+                .collect()
+        })
+    });
+    // A site's forms are immutable, so the prepared bodies always line up
+    // with its clauses; fall back to fresh copies rather than trust a
+    // mismatched entry if that invariant were ever broken.
+    let bodies = bodies.filter(|bodies| bodies.len() == clauses.len());
+    let mut arities = Vec::with_capacity(clauses.len());
+    for (i, (params, body)) in clauses.iter().enumerate() {
+        arities.push(parse_arity_with_body(
+            &resolve_auto_forms(params, env)?,
+            body,
+            bodies.as_ref().map(|bodies| &bodies[i]),
+        )?);
+    }
+    // The shared bodies are charged to the GC once per site, by the first
+    // closure built from them; later instances charge only their own parts.
+    if let (Some(site), Some(_)) = (site, &bodies)
+        && !site.expansion.claim_function_body_charge()
+    {
+        for arity in &mut arities {
+            arity.charge_body = false;
+        }
+    }
+
+    let (closed_over_names, closed_over_vals) =
+        super::capture::capture_locals(&arities, name.as_deref(), env);
 
     let mut cljrs_fn = CljxFn::new(
         name.clone(),
@@ -292,6 +342,14 @@ fn eval_fn(args: &[Form], env: &mut Env) -> EvalResult {
 
 /// Parse one arity: params-form and body forms.
 pub fn parse_arity(params_form: &Form, body: &[Form]) -> EvalResult<CljxFnArity> {
+    parse_arity_with_body(params_form, body, None)
+}
+
+fn parse_arity_with_body(
+    params_form: &Form,
+    body: &[Form],
+    prepared_body: Option<&Arc<[Form]>>,
+) -> EvalResult<CljxFnArity> {
     let Some(param_forms) = params_form.as_vector() else {
         return Err(EvalError::Runtime(
             "fn arity params must be a vector".into(),
@@ -351,12 +409,15 @@ pub fn parse_arity(params_form: &Form, body: &[Form]) -> EvalResult<CljxFnArity>
         }
     }
 
-    let body = desugar_pre_post_conditions(body);
+    let body = prepared_body
+        .cloned()
+        .unwrap_or_else(|| desugar_pre_post_conditions(body).into());
 
     Ok(CljxFnArity {
         params,
         rest_param,
-        body: body.into(),
+        body,
+        charge_body: true,
         destructure_params,
         destructure_rest,
         ir_arity_id: crate::interp::arity::fresh_arity_id(),
@@ -382,7 +443,7 @@ pub fn parse_arity(params_form: &Form, body: &[Form]) -> EvalResult<CljxFnArity>
 ///    (assert (pos? %))
 ///    %)]
 /// ```
-fn desugar_pre_post_conditions(body: &[Form]) -> Vec<Form> {
+pub(super) fn desugar_pre_post_conditions(body: &[Form]) -> Vec<Form> {
     let first = match body.first() {
         Some(f) => f,
         None => return body.to_vec(),
@@ -671,7 +732,11 @@ fn eval_virtualized_chain(
         // Evaluate the non-collection arguments.
         let mut args = vec![transient.clone()];
         for arg_form in expr_forms.iter().skip(2) {
-            args.push(eval(arg_form, env)?);
+            let arg = {
+                let _args_root = crate::env::gc_roots::root_values(&args);
+                eval(arg_form, env)?
+            };
+            args.push(arg);
         }
 
         // Apply the transient operation.
@@ -726,6 +791,64 @@ fn eval_chain_normally(
 // ── loop* / recur ─────────────────────────────────────────────────────────────
 
 pub fn eval_loop(args: &[Form], env: &mut Env) -> EvalResult {
+    eval_loop_impl(args, env, None)
+}
+
+/// Evaluate the final form of a tree-walked function body whose parameters
+/// are bound in `env.frames[param_frame]`.
+///
+/// A direct `(loop [...] ...)` / `(loop* [...] ...)` in this position is the
+/// last thing the function does, and its simple binding names hide the
+/// parameters of the same name throughout its body. Once its initializers
+/// have run, such shadowed parameters are unobservable, so they are retired
+/// from the parameter frame: `(defn f [s] (loop [s s] ... (recur (next s))))`
+/// then does not pin the head of `s` for the whole loop (#538).
+///
+/// Anything less direct — a loop under `if`, `let`, `try`, a macro, or with
+/// reader conditionals in its head — is evaluated normally and retains its
+/// outer bindings.
+#[cfg(not(feature = "no-gc"))]
+pub(crate) fn eval_fn_tail(form: &Form, env: &mut Env, param_frame: usize) -> EvalResult {
+    let FormKind::List(parts) = &form.kind else {
+        return eval(form, env);
+    };
+    let Some(head @ ("loop" | "loop*")) = parts.first().and_then(Form::as_symbol) else {
+        return eval(form, env);
+    };
+    if parts
+        .iter()
+        .any(|f| matches!(f.kind, FormKind::ReaderCond { .. }))
+    {
+        return eval(form, env);
+    }
+    // Mirror what `eval` does for any list form before dispatching it.
+    cljrs_value::realization::catch_value(|| {
+        if !crate::env::gas::charge(1) {
+            return Err(EvalError::GasExhausted);
+        }
+        crate::env::policy::check_special(head)?;
+        eval_loop_impl(&parts[1..], env, Some(param_frame))
+    })
+    .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
+}
+
+/// Replace with `nil` every binding in `env.frames[frame]` named by a simple
+/// symbol in `patterns`.
+#[cfg(not(feature = "no-gc"))]
+fn retire_shadowed(patterns: &[Form], frame: usize, env: &mut Env) {
+    let Some(frame) = env.frames.get_mut(frame) else {
+        return;
+    };
+    for name in patterns.iter().filter_map(Form::as_symbol) {
+        for (bound, value) in frame.bindings.iter_mut() {
+            if bound.as_ref() == name {
+                *value = Value::Nil;
+            }
+        }
+    }
+}
+
+fn eval_loop_impl(args: &[Form], env: &mut Env, retire_frame: Option<usize>) -> EvalResult {
     let bindings = match args.first().and_then(|f| f.as_vector()) {
         Some(v) => expand_pairs(v)
             .map_err(|_| EvalError::Runtime("loop* binding vector must have even length".into()))?
@@ -741,26 +864,38 @@ pub fn eval_loop(args: &[Form], env: &mut Env) -> EvalResult {
 
     #[cfg(feature = "no-gc")]
     let mut initial_scope = cljrs_gc::alloc_ctx::ScratchGuard::new();
-    for i in (1..bindings.len()).step_by(2) {
-        // The values already evaluated are in no Env frame yet, so root them
-        // while a later init expression runs.
-        let evaluated = {
-            let _vals_root = crate::env::gc_roots::root_values(&current_vals);
-            eval(&bindings[i], env)
-        };
-        match evaluated {
-            Ok(value) => current_vals.push(value),
-            Err(error) => {
-                #[cfg(feature = "no-gc")]
-                {
-                    initial_scope.pop_for_return();
-                    return crate::interp::eval::publish_result(Err(error), None);
-                }
-                #[cfg(not(feature = "no-gc"))]
-                return Err(error);
-            }
+    // Initial entry binds like `let`: each initializer sees the patterns bound
+    // by the initializers before it (not a shadowed outer binding).  The
+    // values are collected and rebound in the per-iteration frame below; this
+    // temporary frame only serves the initializers.
+    let init_result = env.with_frame(|env| -> Result<(), EvalError> {
+        for (pat, init) in patterns.iter().zip(bindings.iter().skip(1).step_by(2)) {
+            // A destructured init value is not itself in any Env frame, so
+            // root the values already evaluated while a later init runs.
+            let value = {
+                let _vals_root = crate::env::gc_roots::root_values(&current_vals);
+                eval(init, env)?
+            };
+            bind_pattern(pat, value.clone(), env)?;
+            current_vals.push(value);
         }
+        Ok(())
+    });
+    #[cfg(feature = "no-gc")]
+    if let Err(error) = init_result {
+        initial_scope.pop_for_return();
+        return crate::interp::eval::publish_result(Err(error), None);
     }
+    #[cfg(not(feature = "no-gc"))]
+    init_result?;
+    // Every initializer has read the outer bindings it needs; from here on
+    // the loop's own bindings hide the shadowed ones (see `eval_fn_tail`).
+    #[cfg(not(feature = "no-gc"))]
+    if let Some(frame) = retire_frame {
+        retire_shadowed(&patterns, frame, env);
+    }
+    #[cfg(feature = "no-gc")]
+    let _ = retire_frame;
     #[cfg(feature = "no-gc")]
     let mut recur_lease = cljrs_gc::region::RegionLease::for_values(&current_vals);
     #[cfg(feature = "no-gc")]
@@ -836,11 +971,9 @@ pub fn eval_loop(args: &[Form], env: &mut Env) -> EvalResult {
 }
 
 fn eval_recur(args: &[Form], env: &mut Env) -> EvalResult {
-    let vals: Vec<Value> = args
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
-    Err(EvalError::Recur(vals))
+    Err(EvalError::Recur(crate::interp::eval::eval_rooted(
+        args, env,
+    )?))
 }
 
 /// Eval body forms, propagating Recur without catching it.
@@ -1120,11 +1253,13 @@ fn eval_try(args: &[Form], env: &mut Env) -> EvalResult {
     // the pending result or exception (matching JVM/Clojure semantics).
     // An uncatchable resource error is never superseded, so a throwing
     // `finally` cannot make it catchable (the compiled `rt_try` agrees).
-    if !fin_body.is_empty()
-        && let Err(error) = eval_body(fin_body, env)
-        && !matches!(&result, Err(pending) if is_resource_error(pending))
-    {
-        return Err(error);
+    if !fin_body.is_empty() {
+        let _result_root = crate::env::gc_roots::root_eval_result(&result);
+        if let Err(error) = eval_body(fin_body, env)
+            && !matches!(&result, Err(pending) if is_resource_error(pending))
+        {
+            return Err(error);
+        }
     }
 
     result
@@ -1654,6 +1789,129 @@ pub fn parse_require_spec_form(form: &Form) -> Result<RequireSpec, String> {
     }
 }
 
+// ── use ───────────────────────────────────────────────────────────────────────
+
+/// Parse one argument of `(:use …)` / `use` into the specs it names: a symbol,
+/// a lib vector `[my.ns :only [a] :exclude [b] :rename {c d} :as m]`, or a
+/// prefix list `(my ns [other :only [e]])`. The `:reload`, `:reload-all` and
+/// `:verbose` flags name nothing.
+///
+/// Public so the AOT compiler and the `use` builtin parse specs as `ns` does.
+pub fn parse_use_spec_form(form: &Form) -> Result<Vec<RequireSpec>, String> {
+    let form = form.unmeta();
+    match &form.kind {
+        FormKind::Keyword(k) if matches!(k.as_str(), "reload" | "reload-all" | "verbose") => {
+            Ok(Vec::new())
+        }
+        FormKind::Symbol(s) => Ok(vec![parse_use_lib(None, s, &[])?]),
+        FormKind::List(items) => parse_use_prefix_list(&expand_reader_conds(items)),
+        FormKind::Vector(items) => {
+            let items = expand_reader_conds(items);
+            match items.get(1).map(|f| &f.kind) {
+                // A vector whose second element is not an option is a prefix list.
+                Some(FormKind::Symbol(_) | FormKind::Vector(_) | FormKind::List(_)) => {
+                    parse_use_prefix_list(&items)
+                }
+                _ => Ok(vec![parse_use_libspec(None, &items)?]),
+            }
+        }
+        _ => Err("use spec must be a symbol, vector or prefix list".into()),
+    }
+}
+
+fn parse_use_prefix_list(items: &[Form]) -> Result<Vec<RequireSpec>, String> {
+    let Some(FormKind::Symbol(prefix)) = items.first().map(|f| &f.kind) else {
+        return Err("use prefix list must start with a symbol".into());
+    };
+    let mut specs = Vec::new();
+    for item in &items[1..] {
+        match &item.unmeta().kind {
+            FormKind::Symbol(s) => specs.push(parse_use_lib(Some(prefix), s, &[])?),
+            FormKind::Vector(lib) => {
+                specs.push(parse_use_libspec(Some(prefix), &expand_reader_conds(lib))?)
+            }
+            _ => {
+                return Err(format!(
+                    "use prefix list {prefix}: expected a symbol or vector"
+                ));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+fn parse_use_libspec(prefix: Option<&str>, items: &[Form]) -> Result<RequireSpec, String> {
+    match items.first().map(|f| &f.kind) {
+        Some(FormKind::Symbol(s)) => parse_use_lib(prefix, s, &items[1..]),
+        _ => Err("use spec: first element must be a symbol".into()),
+    }
+}
+
+fn parse_use_lib(prefix: Option<&str>, lib: &str, options: &[Form]) -> Result<RequireSpec, String> {
+    let sym = cljrs_value::Symbol::parse(lib);
+    let ns: Arc<str> = match prefix {
+        Some(prefix) => Arc::from(format!("{prefix}.{}", sym.name)),
+        None => sym.name.clone(),
+    };
+    let mut alias = None;
+    let mut filter = UseFilter::default();
+    for pair in options.chunks(2) {
+        let [option, value] = pair else {
+            return Err(format!("use {ns}: an option is missing its value"));
+        };
+        let FormKind::Keyword(option) = &option.kind else {
+            return Err(format!("use {ns}: expected an option keyword"));
+        };
+        match option.as_str() {
+            "as" => match &value.kind {
+                FormKind::Symbol(s) => alias = Some(Arc::from(s.as_str())),
+                _ => return Err("use :as expects a symbol".into()),
+            },
+            "only" => filter.only = Some(use_names(value, "only")?),
+            "exclude" => filter.exclude = use_names(value, "exclude")?,
+            "rename" => {
+                let FormKind::Map(entries) = &value.kind else {
+                    return Err("use :rename expects a map".into());
+                };
+                if entries.len() % 2 != 0 {
+                    return Err("use :rename expects an even-sized map".into());
+                }
+                for entry in entries.chunks(2) {
+                    let (FormKind::Symbol(from), FormKind::Symbol(to)) =
+                        (&entry[0].kind, &entry[1].kind)
+                    else {
+                        return Err("use :rename expects symbol keys and values".into());
+                    };
+                    filter
+                        .rename
+                        .push((Arc::from(from.as_str()), Arc::from(to.as_str())));
+                }
+            }
+            other => return Err(format!("use does not support :{other}")),
+        }
+    }
+    Ok(RequireSpec {
+        ns,
+        version: sym.version.clone(),
+        alias,
+        refer: RequireRefer::Use(filter),
+    })
+}
+
+/// A vector or list of symbols (`:only` / `:exclude`).
+fn use_names(form: &Form, option: &str) -> Result<Vec<Arc<str>>, String> {
+    let (FormKind::Vector(items) | FormKind::List(items)) = &form.kind else {
+        return Err(format!("use :{option} expects a sequence of symbols"));
+    };
+    expand_reader_conds(items)
+        .iter()
+        .map(|f| match &f.kind {
+            FormKind::Symbol(s) => Ok(Arc::from(s.as_str())),
+            _ => Err(format!("use :{option} expects symbols")),
+        })
+        .collect()
+}
+
 // ── ns ────────────────────────────────────────────────────────────────────────
 
 /// Extract the ns name and optional metadata from the `ns` macro's name form.
@@ -1818,13 +2076,20 @@ fn eval_ns(args: &[Form], env: &mut Env) -> EvalResult {
                         load_ns(env.globals.clone(), &spec, &name)?;
                     }
                 }
+                Some(FormKind::Keyword(k)) if k == "use" => {
+                    for spec_form in &expand_reader_conds(&items[1..]) {
+                        for spec in parse_use_spec_form(spec_form).map_err(EvalError::Runtime)? {
+                            load_ns(env.globals.clone(), &spec, &name)?;
+                        }
+                    }
+                }
                 Some(FormKind::Keyword(k)) if k == "import" => {
                     for spec in &expand_reader_conds(&items[1..]) {
                         import_types(env, &name, spec)?;
                     }
                 }
                 // `:refer-clojure` was handled in the pass above; other clauses
-                // (`:use`) — skip for now.
+                // (`:gen-class`) have nothing to do here.
                 _ => {}
             }
         }
@@ -1947,7 +2212,7 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
     // (letfn [(f [params] body...) ...] body...)
     //
     // Three passes, because a closure here captures VALUES, not cells:
-    // `eval_fn` snapshots `env.all_local_bindings()`, so a name bound after the
+    // `eval_fn` snapshots the referenced local bindings, so a name bound after the
     // closure was built is invisible to it forever. Binding each fn as it was
     // built therefore gave letfn `let`-like sequential scope — a backward
     // reference resolved, a forward one or a mutual pair raised "unbound
@@ -1959,8 +2224,8 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
 
     env.push_frame();
 
-    // Pass 1: bind every name to nil, so the pass-2 snapshot CONTAINS all of
-    // them. A capture list cannot grow after the fact; it can only be corrected.
+    // Pass 1: bind every name to nil, so pass 2 can capture any referenced
+    // sibling. A capture list cannot grow after the fact; only be corrected.
     for binding in &bindings {
         if let Some(parts) = binding.as_list() {
             if parts.is_empty() {
@@ -1976,8 +2241,8 @@ pub fn push_letfn_frame(args: &[Form], env: &mut Env) -> EvalResult<()> {
         }
     }
 
-    // Pass 2: build the closures. Each captures the real value of any sibling
-    // already built and nil for the rest.
+    // Pass 2: build the closures. Each captures the real value of any referenced
+    // sibling already built and nil for referenced siblings not yet built.
     let mut built: Vec<(Arc<str>, Value)> = Vec::new();
     for binding in &bindings {
         if let Some(parts) = binding.as_list() {
@@ -2050,6 +2315,7 @@ fn eval_alias(args: &[Form], env: &mut Env) -> EvalResult {
         ));
     }
     let alias_val = eval(&args[0], env)?;
+    let _alias_val_root = crate::env::gc_roots::root_value(&alias_val);
     let ns_val = eval(&args[1], env)?;
 
     let alias_name = extract_ns_name(&alias_val)?;
@@ -2160,10 +2426,6 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
     Ok(Value::Protocol(GcPtr::new(proto)))
 }
 
-/// Build a `CljxFn` from the tail of a method-impl list: `(name [params] body...)`.
-/// `parts[0]` is the method name symbol (ignored here — caller handles it).
-/// `parts[1]` is the params vector.
-/// `parts[2..]` is the body.
 /// Bring a defrecord's FIELDS into scope in a method body, as
 /// `(let* [f (:f this) ...] body...)`.
 ///
@@ -2173,37 +2435,27 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
 /// fields as instance fields of the generated class, so they are simply in
 /// scope.
 ///
-/// A field whose name a PARAM already takes is skipped: the param shadows the
-/// field in Clojure, and binding it here would shadow the param instead.
+/// A field whose name a PARAM already takes, directly or by destructuring, is
+/// skipped: the param shadows the field in Clojure, and binding it here would
+/// shadow the param instead.
 /// Returns None when there is nothing to bind, or when the first param is not
 /// a plain symbol (a destructured `this` has no name to read the fields from).
-fn synth_field_scope(
+pub(super) fn synth_field_scope(
     params_form: &Form,
     fields: &[Arc<str>],
     mutable_fields: &[Arc<str>],
     body: &[Form],
 ) -> Option<Vec<Form>> {
-    let param_forms = match &params_form.kind {
-        FormKind::Vector(v) => v,
+    let param_forms = params_form.as_vector()?;
+    let this_name = match &param_forms.first()?.unmeta().kind {
+        FormKind::Symbol(s) => s.clone(),
         _ => return None,
     };
-    let this_name = match param_forms.first().map(|f| &f.kind) {
-        Some(FormKind::Symbol(s)) => s.clone(),
-        _ => return None,
-    };
-    let param_names: Vec<&str> = param_forms
-        .iter()
-        .filter_map(|f| match &f.kind {
-            FormKind::Symbol(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-
     let span = params_form.span.clone();
     let is_mut = |name: &str| mutable_fields.iter().any(|m| m.as_ref() == name);
     let mut bindings: Vec<Form> = Vec::new();
     for field in fields {
-        if param_names.contains(&field.as_ref()) {
+        if param_forms.iter().any(|p| binds(p, field)) {
             continue;
         }
         bindings.push(Form::new(FormKind::Symbol(field.to_string()), span.clone()));
@@ -2242,52 +2494,6 @@ fn synth_field_scope(
     ];
     let_forms.extend_from_slice(body);
     Some(vec![Form::new(FormKind::List(let_forms), span)])
-}
-
-fn build_impl_fn(
-    parts: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<Value> {
-    if parts.len() < 2 {
-        return Err(EvalError::Runtime(
-            "protocol method impl requires params and body".into(),
-        ));
-    }
-    // parts[1] should be the params vector.
-    let unshadowed = (!fields.is_empty())
-        .then(|| crate::interp::reify::unshadow_this(&parts[1]))
-        .flatten();
-    let params_form = unshadowed.as_ref().unwrap_or(&parts[1]);
-    let body = &parts[2..];
-    let scoped;
-    let body: &[Form] = if fields.is_empty() {
-        body
-    } else {
-        match synth_field_scope(params_form, fields, mutable_fields, body) {
-            Some(v) => {
-                scoped = v;
-                &scoped
-            }
-            None => body,
-        }
-    };
-    let arity = parse_arity(params_form, body)?;
-    let (closed_over_names, closed_over_vals) = env.all_local_bindings();
-    // A protocol method impl must NOT be a named fn: a name binds itself inside
-    // its own body, so `(-s [_ t] (-s inner t))` would call itself instead of the
-    // protocol function of the same name and recurse forever (malli's registries
-    // delegate this way).
-    let cljrs_fn = CljxFn::new(
-        None,
-        vec![arity],
-        closed_over_names,
-        closed_over_vals,
-        false,
-        Arc::clone(&env.current_ns),
-    );
-    Ok(Value::Fn(GcPtr::new_isolated(cljrs_fn)))
 }
 
 // ── binding ───────────────────────────────────────────────────────────────────
@@ -2388,8 +2594,11 @@ fn parse_field_specs(form: &Form, ctx: &str) -> EvalResult<Vec<(Arc<str>, bool)>
 /// live cells. It does NOT synthesise constructors or intern the type symbol —
 /// that sugar lives in the `deftype` bootstrap macro (`->T`, `(def T 'T)`), which
 /// is what makes deftype a particular case of a Clojure macro over this form.
+///
+/// With `:reify` in place of the field vector it makes an instance instead.
 fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
-    // (deftype* TypeName [field ...] Proto (method [this] body) ...)
+    // (deftype* TypeName [field ...] :record? Proto (method [this] body) ...)
+    // (deftype* TypeName :reify Proto (method [this] body) ...)
     if args.len() < 2 {
         return Err(EvalError::Runtime(
             "deftype* requires a name and field vector".into(),
@@ -2399,8 +2608,9 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     // name reads, and deliberately not applied anywhere it would not belong.
     let (type_name, _) = require_sym_meta(args, 0, "deftype*", env)?;
     let type_tag = qualified_type_tag(&type_name, env);
-    if matches!(&args[1].unmeta().kind, FormKind::Keyword(k) if k == "reify") {
-        return crate::interp::reify::eval_reify_star(&type_tag, &args[2..], env);
+
+    if matches!(&args[1].kind, FormKind::Keyword(k) if k == "reify") {
+        return eval_reify(type_tag, &args[2..], env);
     }
 
     let specs = parse_field_specs(&args[1], "deftype*")?;
@@ -2411,12 +2621,26 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
         .map(|(n, _)| n.clone())
         .collect();
 
+    // `defrecord` marks its type with `:record` after the fields, so that `new`
+    // builds the same kind of instance as `->T`.
+    let is_record = matches!(
+        args.get(2).map(|f| &f.unmeta().kind),
+        Some(FormKind::Keyword(k)) if k == "record"
+    );
+    let (kind, impls) = if is_record {
+        (DatatypeKind::Record, &args[3..])
+    } else {
+        (DatatypeKind::Type, &args[2..])
+    };
+    env.globals
+        .register_type_fields(type_tag.clone(), kind, specs.into());
+
     // Register protocol/interface method impls, with the fields in scope in
-    // each body — same machinery as defrecord/reify. Mutable fields read
-    // through the live cell and are writable with `set!`.
-    register_impls_for_tag(&type_tag, &args[2..], &field_names, &mutable_names, env)?;
-    // Return the minted tag so a caller can feed it straight to
-    // `make-type-instance`: one dataflow source for the tag.
+    // each body. Mutable fields read through the live cell and are writable
+    // with `set!`.
+    register_impls_for_tag(&type_tag, impls, &field_names, &mutable_names, env)?;
+    // Return the minted tag: the `deftype` and `defrecord` macros feed it
+    // straight to `def`, so the tag has a single source.
     Ok(Value::string(type_tag.to_string()))
 }
 
@@ -2456,17 +2680,14 @@ fn resolve_protocol_sym(env: &Env, s: &str) -> Option<GcPtr<Protocol>> {
     }
 }
 
-/// Parse `Proto (method [params] body) ...` segments and register them under `type_tag`.
-/// Shared by `defrecord` and `reify`.
-pub(crate) fn register_impls_for_tag(
-    type_tag: &Arc<str>,
-    forms: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<()> {
-    let mut current_proto: Option<GcPtr<cljrs_value::Protocol>> = None;
-    let mut seen: HashSet<(Arc<str>, Arc<str>)> = HashSet::new();
+/// Parse `Proto (method [params] body) ...` segments, one entry per method.
+/// Shared by `deftype`, `defrecord` and `reify`.
+pub(super) fn parse_method_impls<'a>(
+    forms: &'a [Form],
+    env: &Env,
+) -> EvalResult<Vec<MethodImpl<'a>>> {
+    let mut current_proto: Option<GcPtr<Protocol>> = None;
+    let mut methods: Vec<MethodImpl<'_>> = Vec::new();
 
     for form in forms {
         match &form.unmeta().kind {
@@ -2496,33 +2717,29 @@ pub(crate) fn register_impls_for_tag(
                     Some(s) => Arc::from(s),
                     None => continue,
                 };
-                let mut fn_val = build_impl_fn(parts, fields, mutable_fields, env)?;
-                // Two bodies of one method in this form are overloads by arity
-                // (`(nth [this i] ..) (nth [this i nf] ..)`): merge them into
-                // one fn. A redefinition of the type starts afresh.
-                let overload_key = (proto.get().name.clone(), method_name.clone());
-                if !seen.insert(overload_key) {
-                    let prev = proto
-                        .get()
-                        .impls
-                        .lock()
-                        .unwrap()
-                        .get::<str>(type_tag)
-                        .and_then(|methods| methods.get(&method_name))
-                        .cloned();
-                    if let (Some(Value::Fn(prev)), Value::Fn(new)) = (prev, &fn_val) {
-                        let mut merged = prev.get().clone();
-                        merged.arities.extend(new.get().arities.iter().cloned());
-                        fn_val = Value::Fn(GcPtr::new(merged));
-                    }
-                }
-                proto
-                    .get()
-                    .set_implementation(type_tag.clone(), method_name, fn_val);
-                cljrs_value::bump_protocol_generation();
+                MethodImpl::add_body(&mut methods, proto, method_name, parts);
             }
             _ => {}
         }
+    }
+    Ok(methods)
+}
+
+/// Register the method impls in `forms` under `type_tag`.
+fn register_impls_for_tag(
+    type_tag: &Arc<str>,
+    forms: &[Form],
+    fields: &[Arc<str>],
+    mutable_fields: &[Arc<str>],
+    env: &mut Env,
+) -> EvalResult<()> {
+    for method in parse_method_impls(forms, env)? {
+        let fn_val = method.build_fn(fields, mutable_fields, env)?;
+        method
+            .protocol
+            .get()
+            .set_implementation(type_tag.clone(), method.name.clone(), fn_val);
+        cljrs_value::bump_protocol_generation();
     }
     Ok(())
 }
