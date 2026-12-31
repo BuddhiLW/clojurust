@@ -560,7 +560,8 @@ pub struct CljxFnArity {
 }
 
 pub struct CljxFn {
-    pub name: Option<Arc<str>>,
+    pub name: Option<Arc<str>>,  // bound to the fn inside its own body
+    pub label: Option<Arc<str>>, // for error messages only; set on inline protocol method impls
     pub arities: Vec<CljxFnArity>,
     pub closed_over_names: Vec<Arc<str>>,
     pub closed_over_vals: Vec<Value>,
@@ -569,6 +570,9 @@ pub struct CljxFn {
     pub is_async: bool,       // ^:async — dispatched via the async runtime when one is registered
     pub defining_ns: Arc<str>,
     pub self_ptr: Option<GcPtr<CljxFn>>, // back-pointer for named-fn pointer identity (issue #194)
+}
+impl CljxFn {
+    pub fn display_name(&self) -> &str; // name, else label, else "fn"
 }
 ```
 
@@ -807,7 +811,9 @@ impl DatatypeKind {
 Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors),
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
-(returns new TypeInstance), and `count`.
+(returns new TypeInstance), and `count`.  `assoc` goes through
+`TypeInstance::with_fields(&self, MapValue) -> ValueResult<TypeInstance>`,
+which refuses a `reify` instance, as Clojure does.
 
 `kind` says which of the three forms produced the instance.  It is an enum and
 not a `record: bool` because the three answer *different* questions and no two
@@ -959,6 +965,12 @@ pub struct Protocol {
     /// Set by `(defprotocol Name :extend-via-metadata true ...)`; see dispatch
     /// note below.
     pub extend_via_metadata: bool,
+    // (private: the type tags of the `reify` forms that implement it)
+}
+impl Protocol {
+    pub fn add_reify_tag(&self, tag: &Arc<str>);
+    /// `extends?`: a direct impl or a `reify` form, without the Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool;
 }
 
 pub struct ProtocolMethod {
