@@ -138,6 +138,18 @@ cranelift-object   = "0.129.1"
 cranelift-jit      = "0.129.1"
 cranelift-native   = "0.129.1"
 
+# Dev and test builds keep only what a backtrace needs: file and line for the
+# workspace crates, nothing for the dependencies. The workspace has over 200
+# integration test binaries, and each one links the whole runtime, so with full
+# debug info one worktree's `target` passed 50 GiB. Measured on a cljrs-runtime
+# test binary: 86 MiB with line tables everywhere, 63 MiB with this. For a
+# debugger, set CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Release profile for the shipped binaries. Measured on cljrs (x86_64 Linux):
 # 50.5 MB -> 40.5 MB, release build 282 s -> 313 s at -j 4, no measurable
 # runtime change. `panic` stays "unwind": the JIT worker, cljrs-tx and the
